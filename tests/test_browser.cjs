@@ -248,6 +248,83 @@ uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
     await cdp("Emulation.setDeviceMetricsOverride", {width:1600, height:1000, deviceScaleFactor:1, mobile:false});
     await waitFor('typeof state!=="undefined" && state.current && !state.busy');
     await evaluate('element("autoDraft").checked=false; element("autoDraft").dispatchEvent(new Event("change"));');
+    if (process.env.LABELPILOT_YOLO_CROSS_CHECK_ONLY === "1") {
+      const targetDirectory = path.join(home, "cross-target");
+      const incomingDirectory = path.join(selectionHome, "cross-incoming");
+      fs.mkdirSync(targetDirectory);
+      fs.mkdirSync(incomingDirectory);
+      fs.copyFileSync(path.join(images, "image_0.png"), path.join(incomingDirectory, "shared.png"));
+      fs.copyFileSync(path.join(images, "image_2.png"), path.join(incomingDirectory, "added.png"));
+      await evaluate(`(async()=>{
+        window.crossSave=async(project,item,label)=>{
+          const route="/api/projects/"+project+"/items/"+item;
+          const current=await api(route);
+          current.document.shapes=[{label,shape_type:"rectangle",points:[[10,10],[80,35]],attributes:{occlusion:"partial"}}];
+          return api(route,"PUT",{...current,expected_version:current.version,status:"reviewed"});
+        };
+        for(const item of state.items.filter(item=>["image_0","image_1"].includes(item.photo_id)))await crossSave("test",item.id,"class_a");
+        const options={format:"yolo",output_task:"detect",destination:${JSON.stringify(targetDirectory)},split:{train:100,val:0,test:0,unit:"image",seed:42}};
+        const preview=await api("/api/projects/test/export/preview","POST",options);
+        window.crossInitial=await api("/api/projects/test/export","POST",{...options,preview_token:preview.preview_token});
+      })()`);
+      await waitFor('(async()=>{window.crossInitial=await api("/api/projects/test/export/jobs/"+crossInitial.id);return crossInitial.status==="completed";})()');
+      const target = await evaluate("crossInitial.result.directory");
+      const retained = new Map();
+      const initialManifest = JSON.parse(fs.readFileSync(path.join(target, "export_manifest.json"), "utf8"));
+      for (const entry of initialManifest.items) {
+        for (const name of Object.keys(entry.files)) retained.set(name, fs.readFileSync(path.join(target, name)));
+      }
+      await evaluate(`(async()=>{
+        const project=await api("/api/projects","POST",{name:"Cross-project browser",task_type:"detect",image_root:${JSON.stringify(incomingDirectory)},classes:["new_target","class_a","class_b"]});
+        state.projects.push(project);element("projectSelect").add(new Option(project.name,project.id));
+        await selectProject(project.id);
+        for(const item of state.items)await crossSave(project.id,item.id,item.photo_id==="shared"?"class_a":"new_target");
+      })()`);
+      await click("#exportButton");
+      await waitFor('element("exportDialog").open && exportAugmentation.loaded');
+      await check('element("exportMergeProjects").disabled', "Cross-project export remains opt-in and requires incremental mode");
+      await click("#exportIncremental");
+      await check('!element("exportMergeProjects").disabled && element("exportFormat").value==="yolo" && element("exportOutputTask").value==="detect"', "YOLO detection enables the real cross-project checkbox");
+      await click("#includeImages");
+      await click("#exportMergeProjects");
+      await check('element("includeImages").checked && element("includeImages").disabled && element("reviewedOnly").checked && element("reviewedOnly").disabled && element("exportUpdateAugmentation").disabled', "Cross-project merge enforces reviewed sources, image copies and inherited augmentation");
+      for (const [control, unsupported, supported] of [["exportOutputTask", "segment", "detect"], ["exportFormat", "labelme", "yolo"]]) {
+        await evaluate(`element(${JSON.stringify(control)}).value=${JSON.stringify(unsupported)};element(${JSON.stringify(control)}).dispatchEvent(new Event("input",{bubbles:true}));`);
+        await check('element("exportMergeProjects").disabled && !element("exportMergeProjects").checked && !element("includeImages").disabled', "Unsupported export settings clear cross-project opt-in and restore image controls");
+        await evaluate(`element(${JSON.stringify(control)}).value=${JSON.stringify(supported)};element(${JSON.stringify(control)}).dispatchEvent(new Event("input",{bubbles:true}));`);
+        await click("#exportMergeProjects");
+      }
+      await evaluate('window.crossPickerApi=api;api=async(route,method,body)=>route==="/api/exports/select"?{cancelled:false,directory:'+JSON.stringify(target)+'}:crossPickerApi(route,method,body);');
+      await click("#chooseExportFolder");
+      await waitFor('exportPreview.plan?.data.incremental?.cross_project && exportPreview.plan.data.incremental.added===1 && !element("createExport").disabled');
+      await check('exportPreview.plan.data.incremental.deduplicated===1 && exportPreview.plan.data.incremental.settings_preserved', "Real preflight reports one new image, one deduplicated source and preserved target rules");
+      await evaluate('window.crossOriginalConfirm=window.confirm;window.crossConfirmations=[];window.confirm=message=>{crossConfirmations.push(message);return true;};');
+      await click("#createExport");
+      await waitFor('!exportPreview.running && exportPreview.job?.result?.original_images===3 && element("exportProgress").value===100');
+      await check('crossConfirmations.some(message=>message.includes("另一个项目")) && exportPreview.job.result.integrity_check.passed && exportPreview.job.result.directory===crossInitial.result.directory', "Confirmed cross-project merge completes in the existing root with integrity validation");
+      const merged = JSON.parse(fs.readFileSync(path.join(target, "export_manifest.json"), "utf8"));
+      assert.deepEqual(merged.classes, ["class_a", "class_b", "new_target"]);
+      assert.equal(merged.original_images, 3);
+      assert.equal(merged.source_projects.length, 2);
+      for (const [name, contents] of retained) assert.deepEqual(fs.readFileSync(path.join(target, name)), contents);
+      await evaluate("updateExportPreview()");
+      await waitFor('exportPreview.plan?.data.incremental?.skipped===2 && !element("createExport").disabled');
+      await click("#createExport");
+      await waitFor('!exportPreview.running && exportPreview.job?.result?.incremental?.skipped===2');
+      const beforeConflict = fs.readFileSync(path.join(target, "export_manifest.json"));
+      await evaluate(`(async()=>{
+        const item=state.items.find(item=>item.photo_id==="shared");const route=projectUrl("/items/"+item.id);
+        const current=await api(route);current.document.shapes[0].points[0][0]+=1;
+        await api(route,"PUT",{...current,expected_version:current.version,status:"reviewed"});updateExportPreview();
+      })()`);
+      await waitFor('element("exportPreviewStatus").textContent.includes("同图标注冲突") && element("createExport").disabled');
+      assert.deepEqual(fs.readFileSync(path.join(target, "export_manifest.json")), beforeConflict);
+      for (const [name, contents] of retained) assert.deepEqual(fs.readFileSync(path.join(target, name)), contents);
+      fs.writeFileSync(path.join(home, "yolo-cross-project.png"), Buffer.from((await cdp("Page.captureScreenshot", {format:"png"})).data, "base64"));
+      assert.deepEqual(errors, [], "No browser runtime errors in YOLO cross-project merge");
+      context.diagnostic("Focused YOLO cross-project UI, folder merge, class remapping, repeat export and conflict protection passed");
+      return;
+    }
     await check('window.legacyAssetLoaded!==true && getComputedStyle(document.body).getPropertyValue("--legacy-style-loaded").trim()!=="1" && /[?&]v=[a-f0-9]{16}/.test(document.querySelector("script[src]").src) && /[?&]v=[a-f0-9]{16}/.test(document.querySelector("link[rel=stylesheet]").href)', "A normal navigation bypasses cached legacy assets and loads a matching versioned script and stylesheet");
     await waitFor('Array.from(element("imageList").querySelectorAll("img")).every(image=>image.complete && image.naturalWidth>0)');
     await evaluate('window.queueRowsBeforeRefresh=Array.from(element("imageList").querySelectorAll(".image-row")); window.queueImagesBeforeRefresh=queueRowsBeforeRefresh.map(row=>row.querySelector("img"));');
@@ -554,8 +631,9 @@ uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
     await waitFor('!exportPreview.selecting');
     await check('element("exportDestination").value==='+JSON.stringify(downloads), "The chosen local folder is displayed without manual path entry");
     await evaluate('api=pickerApi;');
-    await check('element("augmentationPreset").value==="none" && element("augmentationPreset").options.length===7 && element("augmentationCopies").disabled', "Export defaults to no augmentation and offers five presets plus all-presets mode");
+    await check('element("augmentationPreset").value==="none" && element("augmentationPreset").options.length===10 && element("augmentationCopies").disabled', "Export defaults to no augmentation and offers eight presets plus all-presets mode");
     await check('element("exportWorkers").value==="0" && element("exportReuseCache").checked', "Export acceleration defaults to bounded automatic parallelism and safe reusable cache");
+    await check('!element("exportUpdateAugmentation").checked && element("exportUpdateAugmentation").disabled', "Independent folder export never opts into rebuilding existing augmentation");
     const setExportValue = (id, value) => evaluate(`element(${JSON.stringify(id)}).value=${JSON.stringify(String(value))};element(${JSON.stringify(id)}).dispatchEvent(new Event(element(${JSON.stringify(id)}).tagName==="SELECT" ? "change" : "input",{bubbles:true}));`);
     await evaluate('window.exportApi=api;window.exportRequests=[];api=async(path,method,body)=>{if(path.endsWith("/export"))exportRequests.push(body);const result=await exportApi(path,method,body);if(path.includes("/export/jobs/") && result.status==="completed")window.lastExportResult=result.result;return result;};');
     await setExportValue("splitTrain", 70);
@@ -598,6 +676,7 @@ uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
     await click("#exportButton");
     await click("#refreshExportPreview");
     await waitFor('!element("createExport").disabled && element("exportImageCount").textContent==="4"');
+    await check('exportPreview.plan.data.capacity.output_images===4 && element("exportPreviewStatus").textContent.includes("无固定张数上限")', "Folder preflight displays actual planned output count and capacity without a fixed image limit");
     await check('element("exportEmptyCount").textContent==="3" && element("exportObjectCount").textContent==="3" && element("exportClassRows").textContent.includes("qrade_customQ") && element("exportPreviewIssues").textContent.includes("训练集中没有标注")', "Preview reports confirmed negatives, class counts and missing training classes");
     const beforeExport = await evaluate('JSON.stringify(state.current)');
     await evaluate('(async()=>{const route=projectUrl("/items/"+state.items.at(-1).id);const row=await api(route);await api(route,"PUT",{...row,expected_version:row.version,status:"reviewed",confirmed_empty:true});})()');
@@ -632,6 +711,7 @@ with contextlib.nullcontext(archive) as archive:
     await evaluate('window.incrementalPickerApi=api;api=async(route,method,body)=>route==="/api/exports/select" ? {cancelled:false,directory:'+JSON.stringify(splitExport)+'} : incrementalPickerApi(route,method,body);');
     await click("#chooseExportFolder");
     await waitFor('exportPreview.plan?.data.incremental?.skipped===4 && !element("createExport").disabled');
+    await check('exportPreview.plan.data.incremental.augmentation_preserved && !element("exportUpdateAugmentation").disabled && !element("exportUpdateAugmentation").checked', "Incremental export preserves the exact previous augmentation unless explicitly updated");
     await check('element("exportImageCount").textContent==="0" && element("exportPreviewStatus").textContent.includes("跳过 4 张") && element("exportDestinationHint").textContent.includes("保持旧编号")', "A native-picker selection previews only newly added or changed files in the existing dataset");
     await click("#createExport");
     await waitFor('!exportPreview.running && lastExportResult.incremental?.skipped===4 && element("exportResult").textContent.includes("增量完成")');
@@ -704,23 +784,23 @@ with contextlib.nullcontext(archive) as archive:
     await check('element("exportResult").textContent.includes("标注完整性校验通过")', "Export displays the completed runtime image and object integrity checks");
     await check(`JSON.stringify(state.current)===${JSON.stringify(beforeExport)}`, "Augmented export never alters the current annotation or review state");
     await setExportValue("augmentationPreset", "all");
-    await check('element("augmentationCopiesLabel").textContent.includes("每种方案") && element("augmentationSummary").textContent.includes("额外生成 10 张") && element("augmentationSummary").textContent.includes("11 倍")', "All-presets mode counts copies per preset and displays the true total");
+    await check('element("augmentationCopiesLabel").textContent.includes("每种方案") && element("augmentationSummary").textContent.includes("额外生成 16 张") && element("augmentationSummary").textContent.includes("17 倍")', "All-presets mode counts copies per preset and displays the true total");
     await setExportValue("augmentationCopies", 3);
-    await check('element("augmentationSummary").textContent.includes("额外生成 15 张") && element("augmentationSummary").textContent.includes("16 倍")', "All-presets mode correctly counts the maximum copy setting");
+    await check('element("augmentationSummary").textContent.includes("额外生成 24 张") && element("augmentationSummary").textContent.includes("25 倍")', "All-presets mode correctly counts the maximum copy setting");
     await setExportValue("augmentationCopies", 1);
-    await check('element("augmentationSummary").textContent.includes("每方案 1 张") && element("augmentationSummary").textContent.includes("含原图共 6 张") && element("augmentationDescription").textContent.includes("不连续叠加")', "All-presets mode explains independent generation and the recommended count");
+    await check('element("augmentationSummary").textContent.includes("每方案 1 张") && element("augmentationSummary").textContent.includes("含原图共 9 张") && element("augmentationDescription").textContent.includes("不连续叠加")', "All-presets mode explains independent generation and the recommended count");
     await waitFor('!element("createExport").disabled');
     const downloadsBeforeAll = fs.readdirSync(downloads).filter(name => fs.statSync(path.join(downloads,name)).isDirectory() && !name.startsWith("."));
     await click("#createExport");
-    await waitFor('element("exportResult").textContent.includes("训练增强 10 张") && !element("createExport").disabled');
-    await check('lastExportResult.images===14 && lastExportResult.augmented_images===10 && lastExportResult.split_counts.train===12 && JSON.stringify(exportRequests.at(-1).augmentation)===JSON.stringify({preset:"all",copies:1,seed:43})', "All-presets selection reaches the backend with correct train-only totals");
-    await check('lastExportResult.acceleration.workers===4 && lastExportResult.acceleration.cache_enabled && lastExportResult.acceleration.cache_misses===10', "All-presets export builds its verified local cache without changing output counts");
-    await evaluate('window.savedExportProgress=element("exportProgressDetail").textContent;window.savedExportResult=element("exportResult").textContent;renderExportJob({status:"writing",percent:40,completed:40,total:100,images_per_second:12.5,remaining_seconds:5,workers:4,cache_hits:15,cache_errors:1});');
-    await check('element("exportProgressDetail").textContent.includes("12.5 张/秒") && element("exportProgressDetail").textContent.includes("预计剩余") && element("exportProgressDetail").textContent.includes("4 路并行") && element("exportProgressDetail").textContent.includes("15 张增强缓存") && element("exportProgressDetail").textContent.includes("已重新生成")', "Live progress renders speed, ETA, parallelism, cache reuse and cache fallback status");
+    await waitFor('element("exportResult").textContent.includes("训练增强 16 张") && !element("createExport").disabled');
+    await check('lastExportResult.images===20 && lastExportResult.augmented_images===16 && lastExportResult.split_counts.train===18 && JSON.stringify(exportRequests.at(-1).augmentation)===JSON.stringify({preset:"all",copies:1,seed:43})', "All-presets selection reaches the backend with correct train-only totals");
+    await check('lastExportResult.acceleration.workers===4 && lastExportResult.acceleration.cache_enabled && lastExportResult.acceleration.cache_misses===16', "All-presets export builds its verified local cache without changing output counts");
+    await evaluate('window.savedExportProgress=element("exportProgressDetail").textContent;window.savedExportResult=element("exportResult").textContent;renderExportJob({status:"writing",percent:40,completed:40,total:100,images_per_second:12.5,remaining_seconds:5,workers:4,cache_hits:15,cache_errors:1,reused_export_images:20});');
+    await check('element("exportProgressDetail").textContent.includes("12.5 张/秒") && element("exportProgressDetail").textContent.includes("预计剩余") && element("exportProgressDetail").textContent.includes("4 路并行") && element("exportProgressDetail").textContent.includes("15 张增强缓存") && element("exportProgressDetail").textContent.includes("已复用旧增强 20 张") && element("exportProgressDetail").textContent.includes("已重新生成")', "Live progress renders speed, ETA, parallelism, export reuse, cache reuse and fallback status");
     await evaluate('element("exportProgressDetail").textContent=savedExportProgress;element("exportResult").textContent=savedExportResult;');
     await eventually(() => fs.readdirSync(downloads).filter(name => fs.statSync(path.join(downloads,name)).isDirectory() && !name.startsWith(".")).length === 4);
     const allExport = path.join(downloads, fs.readdirSync(downloads).find(name => fs.statSync(path.join(downloads,name)).isDirectory() && !name.startsWith(".") && !downloadsBeforeAll.includes(name)));
-    const allCheck = spawnSync(python, ["-c", "import io,json,sys,zipfile; from PIL import Image; from pathlib import Path; root=Path(sys.argv[1]); archive=type('Folder',(),{'read':lambda self,name:(root/name).read_bytes(),'namelist':lambda self:[p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()]})(); manifest=json.loads(archive.read('export_manifest.json')); assert manifest['split_counts']=={'train':12,'val':1,'test':1}; assert manifest['augmentation']['preset']=='all' and manifest['augmentation']['variants_per_image']==5; assert manifest['integrity_check']['passed'] and manifest['integrity_check']['augmented_images_checked']==10; originals={item['id']:item for item in manifest['items'] if 'augmentation' not in item}; variants=[item for item in manifest['items'] if 'augmentation' in item]; assert len(originals)==4 and len(variants)==10; assert len({item['image'] for item in manifest['items']})==14; assert len(archive.namelist())==len(set(archive.namelist())); assert all({entry['augmentation']['preset'] for entry in variants if entry['source_id']==item['id']}==({'gentle','lighting','quality','horizontal','rotation'} if item['split']=='train' else set()) for item in originals.values()); assert all(item['split']==originals[item['source_id']]['split']=='train' and item['annotation_count']==originals[item['source_id']]['annotation_count'] for item in variants); [Image.open(io.BytesIO(archive.read(item['image']))).load() for item in variants]; assert all(len(archive.read(item['image'].replace('images/','labels/',1).rsplit('.',1)[0]+'.txt').decode().splitlines())==item['annotation_count'] for item in manifest['items']); print('All five presets independently written with matching boxes and unique paths')", allExport], {windowsHide:true, encoding:"utf8"});
+    const allCheck = spawnSync(python, ["-c", "import io,json,sys,zipfile; from PIL import Image; from pathlib import Path; root=Path(sys.argv[1]); archive=type('Folder',(),{'read':lambda self,name:(root/name).read_bytes(),'namelist':lambda self:[p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()]})(); manifest=json.loads(archive.read('export_manifest.json')); assert manifest['split_counts']=={'train':18,'val':1,'test':1}; assert manifest['augmentation']['preset']=='all' and manifest['augmentation']['variants_per_image']==8; assert manifest['integrity_check']['passed'] and manifest['integrity_check']['augmented_images_checked']==16; originals={item['id']:item for item in manifest['items'] if 'augmentation' not in item}; variants=[item for item in manifest['items'] if 'augmentation' in item]; assert len(originals)==4 and len(variants)==16; assert len({item['image'] for item in manifest['items']})==20; assert len(archive.namelist())==len(set(archive.namelist())); assert all({entry['augmentation']['preset'] for entry in variants if entry['source_id']==item['id']}==({'gentle','lighting','quality','horizontal','rotation','mosaic','stitch','fold'} if item['split']=='train' else set()) for item in originals.values()); assert all(item['split']==originals[item['source_id']]['split']=='train' and item['annotation_count']==(sum(originals[slot['id']]['annotation_count'] for slot in item['augmentation']['operations']['placements'])-len(item['augmentation']['hidden_shapes']) if 'geometry_version' in item['augmentation'] else originals[item['source_id']]['annotation_count']) for item in variants); [Image.open(io.BytesIO(archive.read(item['image']))).load() for item in variants]; assert all(len(archive.read(item['image'].replace('images/','labels/',1).rsplit('.',1)[0]+'.txt').decode().splitlines())==item['annotation_count'] for item in manifest['items']); print('All eight presets independently written with matching boxes and unique paths')", allExport], {windowsHide:true, encoding:"utf8"});
     assert.equal(allCheck.status, 0, allCheck.stderr || allCheck.error?.message);
     await check(`JSON.stringify(state.current)===${JSON.stringify(beforeExport)}`, "All-presets export preserves the current annotation and review state");
     await setExportValue("augmentationPreset", "rotation");
@@ -781,6 +861,14 @@ print('Rotation ZIP: all angles, dimensions, exact normalized boxes and train-on
     fs.writeFileSync(path.join(home,"augmentation-export.png"), Buffer.from(augmentationScreenshot.data,"base64"));
     context.diagnostic("Five augmentation presets and all-presets mode, copy totals, safety validation, downloaded YOLO ZIPs and annotation preservation passed");
     await cdp("Emulation.setDeviceMetricsOverride", {width:1600,height:1000,deviceScaleFactor:1,mobile:false});
+    if (process.env.LABELPILOT_EXPORT_CHECK_ONLY === "1") {
+      await waitFor('exportPreview.plan?.data.capacity && !element("createExport").disabled');
+      await evaluate('element("exportDialog").querySelector(".dialog-body").scrollTop=0');
+      fs.writeFileSync(path.join(home, "export-capacity.png"), Buffer.from((await cdp("Page.captureScreenshot", {format:"png"})).data, "base64"));
+      assert.deepEqual(errors, [], "No browser runtime errors in the focused folder-export workflow");
+      context.diagnostic("Focused folder export, incremental preservation, capacity, augmentation geometry and cache workflow passed");
+      return;
+    }
     await evaluate('element("exportDialog").close();');
     await click("#cleanButton");
     await waitFor('!element("exportCleaning").hidden && !element("createExport").disabled');

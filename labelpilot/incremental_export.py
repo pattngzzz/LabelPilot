@@ -7,6 +7,7 @@ import threading
 from collections import Counter, OrderedDict
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 from .store import Problem, digest, now
 from .tasks import model_labels
@@ -35,6 +36,28 @@ class ExportFileCache:
         result = digest(path, checkpoint=checkpoint)
         if self.key(path) != key:
             raise Problem("文件在校验过程中发生变化，请等待文件稳定后刷新预检", 409)
+        with self.lock:
+            self.entries[key] = result
+            self.entries.move_to_end(key)
+            while len(self.entries) > self.limit:
+                self.entries.popitem(last=False)
+        return result
+
+    def image_info(self, path, context, loader, checkpoint=None):
+        if checkpoint:
+            checkpoint()
+        state = self.key(path)
+        key = ("image_info", context, state)
+        with self.lock:
+            cached = self.entries.get(key)
+            if cached is not None:
+                self.entries.move_to_end(key)
+                return cached
+        result = loader()
+        if self.key(path) != state:
+            raise Problem("原图在校验过程中发生变化，请等待文件稳定后刷新预检", 409)
+        if checkpoint:
+            checkpoint()
         with self.lock:
             self.entries[key] = result
             self.entries.move_to_end(key)
@@ -106,7 +129,11 @@ def record_entry(archive, entry, offset, source=None, document=None, source_stat
     entry["files"] = {}
     for name in archive.members[offset:]:
         path = archive.root / name
-        entry["files"][name] = {**file_stamp(path), "sha256": digest(path)}
+        before = file_stamp(path)
+        checksum = digest(path)
+        if file_stamp(path) != before:
+            raise Problem("导出文件在回读校验期间发生变化，已中止导出", 409)
+        entry["files"][name] = {**before, "sha256": checksum}
         if name == entry["image"] and entry["files"][name]["sha256"] != entry["sha256"]:
             raise Problem("原图副本回读指纹不一致，已中止导出", 409)
     if source is not None:
@@ -145,11 +172,13 @@ def load_incremental(project, format_name, options, *, checkpoint=None, progress
             raise Problem("目标数据集的项目、格式、标注用途或包含原图设置不一致，请保持一致或完整导出到新目录", 422)
         state.cross_project = manifest["project"] != project.id
         state.multi_project = state.cross_project or len(manifest.get("source_projects", [])) > 1
-        if state.multi_project and (format_name != "paddleocr" or project.task_type != "ocr"
-                or manifest.get("source_task_type", manifest["task_type"]) != "ocr"
+        source_task = manifest.get("source_task_type", manifest["task_type"])
+        compatible = (format_name == "paddleocr" and project.task_type == source_task == "ocr"
+                      or format_name == "yolo" and project.task_type == source_task == manifest["task_type"] == "detect")
+        if state.multi_project and (not compatible or not options.get("include_images", True)
                 or not options.get("reviewed_only", True) or not manifest.get("reviewed_only")
                 or any(entry["status"] != "reviewed" for entry in manifest["items"] if "source_id" not in entry)):
-            raise Problem("跨项目合并仅支持已人工审核、包含原图的 PaddleOCR 数据集", 422)
+            raise Problem("跨项目合并仅支持已人工审核、包含原图的 PaddleOCR 或 YOLO 目标检测数据集；来源任务必须一致", 422)
         classes = manifest["classes"]
         if (not isinstance(classes, list) or not classes or len(set(classes)) != len(classes)
                 or any(not isinstance(name, str) or not name.strip() for name in classes)):
@@ -166,6 +195,7 @@ class IncrementalExport:
     def __init__(self, root, contents):
         self.root = root
         self.manifest = json.loads(contents)
+        self.manifest_bytes = len(contents)
         self.baseline_hash = hashlib.sha256(contents).hexdigest()
         self.originals = {}
         self.by_source = {}
@@ -176,6 +206,7 @@ class IncrementalExport:
         self.source_stamps = {}
         self.checked_directories = set()
         self.augmentation_changed = False
+        self.augmentation_preserved = False
         self.new_classes = []
         self.checkpoint = None
         self.progress = None
@@ -228,18 +259,14 @@ class IncrementalExport:
                 item_id = matches[0]
                 previous = self.originals[item_id]
             if previous:
-                annotation = next(name for name in entry_files(previous, self.manifest) if name.startswith("annotations/"))
-                if not self.check_file(annotation, previous.get("files", {}).get(annotation)):
-                    raise Problem(f"历史标注文件缺失或损坏：{annotation}；请先修复原数据集", 409)
-                stored = json.loads(safe_path(self.root, annotation).read_bytes())
+                same_annotation = self.matching_annotation(store, project, previous, document)
                 if item_id in incoming_signatures and incoming_signatures[item_id] != signature:
                     raise Problem(f"同图标注冲突：{row['photo_id']} 与本批其他来源的标注不同", 409)
                 incoming_signatures[item_id] = signature
-                same_annotation = annotation_content_hash(stored) == signature
                 primary = (previous.get("source_project", self.manifest["project"]), previous.get("source_item", previous["id"]))
                 shared = len(self.references[item_id]) > 1
                 if not same_annotation and (identity != primary or shared):
-                    raise Problem(f"同图标注冲突：{row['photo_id']} 的原文、坐标或属性与已导出版本不同；未覆盖历史标注，请先统一标注或导出到新目录", 409)
+                    raise Problem(f"同图标注冲突：{row['photo_id']} 的类别、文字、坐标或属性与已导出版本不同；未覆盖历史标注，请先统一标注或导出到新目录", 409)
                 if unit != "image" and split_group(row, unit) != previous.get("split_group"):
                     raise Problem(f"同图来源分组不一致：{row['photo_id']}；请统一来源组后合并", 409)
                 if identity != primary:
@@ -267,6 +294,52 @@ class IncrementalExport:
             references.append(reference)
             selected.append({**row, "export_id": item_id})
         return selected
+
+    def matching_annotation(self, store, project, entry, document):
+        from .exporting import output_document, verify_export_annotation
+
+        directory = "labels/" if self.manifest["format"] == "yolo" else "annotations/"
+        annotation = next(name for name in entry_files(entry, self.manifest) if name.startswith(directory))
+        if not self.check_file(annotation, entry.get("files", {}).get(annotation)):
+            raise Problem(f"历史标注文件缺失或损坏：{annotation}；请先修复原数据集", 409)
+        if self.manifest["format"] == "paddleocr":
+            stored = json.loads(safe_path(self.root, annotation).read_bytes())
+            return annotation_content_hash(stored) == annotation_content_hash(document)
+        archived_project = copy.copy(project)
+        archived_project.names = self.manifest["classes"]
+        comparison = SimpleNamespace(project=archived_project, format_name="yolo", output_task="detect")
+        reader = SimpleNamespace(read=lambda name: safe_path(self.root, name).read_bytes())
+        signature = entry.get("source_annotation_sha256")
+        try:
+            if not signature:
+                identity = (entry.get("source_project", self.manifest["project"]),
+                            entry.get("source_item", entry["id"]), entry["revision"])
+                with store.connect() as connection:
+                    revision = connection.execute("SELECT document, status FROM revisions WHERE project=? AND item=? AND version=?",
+                                                  identity).fetchone()
+                    if revision is None:
+                        revision = connection.execute("SELECT document, status FROM annotations WHERE project=? AND item=? AND version=?",
+                                                      identity).fetchone()
+                if revision is None or revision["status"] != "reviewed":
+                    raise Problem("旧 YOLO 清单缺少原始标注指纹，且找不到对应的已审核历史修订；无法安全跨项目去重，请从原项目更新导出或完整导出到新目录", 409)
+                stored = json.loads(revision["document"])
+                expected = output_document(comparison, stored)
+                if (stored.get("labelpilot", {}).get("image_sha256") != entry["sha256"]
+                        or entry.get("annotation_sha256") and content_hash(expected) != entry["annotation_sha256"]
+                        or not entry.get("annotation_sha256") and not self.manifest.get("integrity_check", {}).get("passed")):
+                    raise Problem("旧 YOLO 清单与来源历史修订不一致，无法安全跨项目去重；请先核对原数据集", 409)
+                verify_export_annotation(reader, "yolo", archived_project, expected, entry["image"], entry["split"],
+                                         self.manifest["split_config"], {}, 0, 0)
+                signature = annotation_content_hash(stored)
+                entry["source_annotation_sha256"] = signature
+            matches = signature == annotation_content_hash(document)
+            if matches:
+                expected = output_document(comparison, document)
+                verify_export_annotation(reader, "yolo", archived_project, expected, entry["image"], entry["split"],
+                                         self.manifest["split_config"], {}, 0, 0)
+            return matches
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            raise Problem("历史 YOLO 标注或来源修订无效，无法安全跨项目合并；请先核对原数据集", 409) from exc
 
     def digest(self, path):
         if self.file_cache is not None:
@@ -431,11 +504,75 @@ class IncrementalExport:
         self.stamps[name] = {**stamp, "sha256": actual}
         return not expected or actual == expected.get("sha256")
 
+    def augmentation_variants(self, plan, row, document, source_sha256, settings, checkpoint, sources=None):
+        from .augmentation import restored_variant
+        from .exporting import output_project, verify_export_annotation
+
+        previous = self.originals.get(self.export_id(row))
+        old_settings = self.manifest.get("augmentation") or {}
+        if (self.multi_project or plan.format_name not in ("yolo", "labelme")
+                or not previous or previous["sha256"] != source_sha256
+                or (previous["revision"], previous["status"]) != (row.get("version", 0), row["status"])
+                or previous["split"] != "train"
+                or any(old_settings.get(key) != settings.get(key)
+                       for key in ("seed", "algorithm_version", "engine", "output", "alpha_background"))):
+            return None
+        if previous.get("annotation_sha256") and previous["annotation_sha256"] != content_hash(document):
+            return None
+        if (not previous.get("annotation_sha256")
+                and (plan.format_name not in ("yolo", "labelme", "mask")
+                     or not self.manifest.get("integrity_check", {}).get("passed"))):
+            return None
+        candidates = {entry["augmentation"]["variant"]: entry for entry in self.by_source[self.export_id(row)]
+                      if entry.get("augmentation", {}).get("preset") == settings["preset"]}
+        if any(index not in candidates for index in range(1, settings["copies"] + 1)):
+            return None
+        reader = type("Reader", (), {"read": lambda reader, name: safe_path(self.root, name).read_bytes()})()
+        try:
+            if not previous.get("annotation_sha256"):
+                verify_export_annotation(reader, plan.format_name, output_project(plan), document,
+                                         previous["image"], "train", plan.split_config, {}, 0, 0)
+            variants = []
+            for index in range(1, settings["copies"] + 1):
+                if checkpoint:
+                    checkpoint()
+                entry = candidates[index]
+                if entry.get("source_revision") != previous["revision"]:
+                    return None
+                records = entry.get("files")
+                if not records:
+                    return None
+                contents = {}
+                for name, record in records.items():
+                    path = safe_path(self.root, name)
+                    before = file_stamp(path)
+                    data = path.read_bytes()
+                    if (before != file_stamp(path) or len(data) != record["size"]
+                            or hashlib.sha256(data).hexdigest() != record["sha256"]):
+                        return None
+                    contents[name] = data
+                image = contents[entry["image"]]
+                if hashlib.sha256(image).hexdigest() != entry["sha256"]:
+                    return None
+                variant = restored_variant(document, row["id"], source_sha256, settings, index, image,
+                                           entry["augmentation"], sources)
+                saved = type("Reader", (), {"read": lambda reader, name: contents[name]})()
+                verify_export_annotation(saved, plan.format_name, output_project(plan), variant[2],
+                                         entry["image"], "train", plan.split_config, {}, 0, 0)
+                variants.append(variant)
+            return variants
+        except (Problem, OSError, ValueError, KeyError, TypeError, IndexError):
+            if checkpoint:
+                checkpoint()
+            return None
+
     def reusable(self, plan, row, document, checkpoint):
         from .exporting import output_document, output_project, verify_export_annotation
 
         previous = self.originals.get(self.export_id(row))
         if not previous or (previous["revision"], previous["status"]) != (row.get("version", 0), row["status"]):
+            return False
+        if previous.get("augmentation_input_sha256") != row.get("augmentation_input_sha256"):
             return False
         signature = content_hash(output_document(plan, document))
         if previous.get("annotation_sha256") and previous["annotation_sha256"] != signature:
@@ -458,6 +595,19 @@ class IncrementalExport:
                     expected = output_document(plan, document)
                     if "source_id" in entry:
                         provenance = entry["augmentation"]
+                        if "geometry_version" in provenance:
+                            from .augmentation import geometric_provenance, geometry_sources
+
+                            settings = {**plan.augmentation, "preset": provenance["preset"]}
+                            pool = plan.augmentation_sources if settings["preset"] != "fold" else None
+                            sources = geometry_sources(expected, row["id"], previous["sha256"], pool)
+                            expected, operations = geometric_provenance(sources, row["id"], previous["sha256"],
+                                                                       settings, provenance["variant"])
+                            if operations != provenance:
+                                return False
+                            verify_export_annotation(reader, plan.format_name, output_project(plan), expected,
+                                                     entry["image"], entry["split"], plan.split_config, {}, 0, 0)
+                            continue
                         if entry["source_revision"] != previous["revision"] or provenance["source_sha256"] != previous["sha256"]:
                             return False
                         width, height = expected["imageWidth"], expected["imageHeight"]
@@ -555,6 +705,8 @@ class IncrementalExport:
         return {"directory": str(self.root), "added": self.added, "updated": self.updated, "skipped": self.skipped,
                 "cross_project": self.cross_project, "multi_project": self.multi_project, "deduplicated": self.deduplicated,
                 "target_project": self.manifest["project"], "settings_preserved": self.multi_project,
+                "augmentation_preserved": self.augmentation_preserved,
+                "augmentation_presets": (self.manifest.get("augmentation") or {}).get("presets", []),
                 "augmentation_changed": self.augmentation_changed, "new_classes": self.new_classes,
                 "existing_originals": len(self.originals), "existing_assignments": "preserved",
                 "split_policy": "比例和种子仅用于新增图片，旧图保持集合归属；不自动删除范围外历史数据"}

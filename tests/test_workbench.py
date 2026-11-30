@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from labelpilot.augmentation import PRESETS, augmented_variants, plan_augmentation, validate_augmented_sample
+from labelpilot.augmentation_geometry import GEOMETRIC_PRESETS, geometry_document
 from labelpilot.exporting import export_project, plan_splits, preview_export
 from labelpilot.export_jobs import ExportJobs
 from labelpilot import model_files, native_picker
@@ -107,7 +108,7 @@ def test_folder_export_verified_split_augmentation_and_preservation(reviewed_sto
         root = Path(exported["directory"])
         manifest = json.loads((root / "export_manifest.json").read_text(encoding="utf-8"))
         assert root.parent == destination and root.is_dir()
-        extra = 10 if preset == "all" else 6 if preset == "rotation" else 0
+        extra = 2 * len(PRESETS) if preset == "all" else 6 if preset == "rotation" else 0
         assert exported["images"] == 4 + extra == result["completed"] == result["total"]
         assert result["percent"] == 100 and exported["integrity_check"]["passed"]
         assert manifest["split_counts"] == {"train": 2 + extra, "val": 1, "test": 1}
@@ -181,10 +182,12 @@ def test_incremental_export_append_update_classes_config_and_idempotence(reviewe
         monkeypatch.setattr(export_jobs, "write_members", track)
         incremental["split"] = {"train": 60, "val": 20, "test": 20, "seed": 17, "unit": "image"}
         result, preview = incremental_run(store, jobs, incremental)
-        assert set(seen) == {new_row["id"], changed["item"]["id"]}
+        expected_changed = {new_row["id"], changed["item"]["id"]} | {entry["id"] for entry in originals.values() if entry["split"] == "train"}
+        assert set(seen) == expected_changed
         assert result["result"]["directory"] == str(root)
-        assert preview["incremental"]["added"] == preview["incremental"]["updated"] == 1
-        assert preview["incremental"]["skipped"] == 3
+        assert preview["incremental"]["added"] == 1
+        assert preview["incremental"]["updated"] == len(expected_changed) - 1
+        assert preview["incremental"]["skipped"] == 5 - len(expected_changed)
         manifest = json.loads((root / "export_manifest.json").read_text(encoding="utf-8"))
         assert manifest["original_images"] == 5 and manifest["classes"] == ["object", "new_label"]
         assert manifest["split_config"]["train"] == 60 and manifest["split_config"]["seed"] == 17
@@ -192,7 +195,7 @@ def test_incremental_export_append_update_classes_config_and_idempotence(reviewe
         for entry in manifest["items"]:
             if entry["id"] in originals:
                 assert entry["split"] == originals[entry["id"]]["split"]
-            if entry.get("source_id", entry["id"]) != changed["item"]["id"]:
+            if entry.get("source_id", entry["id"]) not in expected_changed:
                 for name in entry["files"]:
                     if name in before:
                         assert ((root / name).stat().st_mtime_ns, digest(root / name)) == before[name]
@@ -242,7 +245,7 @@ def test_incremental_legacy_manifest_adoption_and_corruption_repair(reviewed_sto
             legacy_label.write_text("shifted or missing boxes\n")
         incremental = {**options, "destination": str(root), "incremental": True}
         adopted, _ = incremental_run(store, jobs, incremental)
-        assert adopted["total"] == (6 if legacy_corruption else 0)
+        assert adopted["total"] == (1 + len(PRESETS) if legacy_corruption else 0)
         assert adopted["result"]["incremental"]["skipped"] == (3 if legacy_corruption else 4)
         assert all((root / name).stat().st_mtime_ns == stamp for name, stamp in images.items())
         manifest = json.loads(path.read_bytes())
@@ -360,7 +363,7 @@ def test_incremental_preserves_class_ids_and_removes_outdated_augmentation(revie
         old_augmented = [name for entry in manifest["items"] if "source_id" in entry for name in entry["files"]]
         store.add_label("test", "new_label")
         store.project("test").names.reverse()
-        options.update(destination=str(root), augmentation=None)
+        options.update(destination=str(root), augmentation=None, update_augmentation=True)
         result, _ = incremental_run(store, jobs, options)
         assert result["result"]["augmented_images"] == 0 and result["result"]["original_images"] == 4
         assert all(not (root / name).exists() for name in old_augmented)
@@ -528,12 +531,12 @@ def test_accelerated_export_is_byte_identical_and_reuses_verified_cache(reviewed
         serial, _ = export(workers=1, reuse_cache=False)
         parallel, _ = export(workers=4, reuse_cache=False)
         cold, cold_record = export(workers=4)
-        assert cold_record["cache_hits"] == 0 and cold_record["cache_misses"] == 30
+        assert cold_record["cache_hits"] == 0 and cold_record["cache_misses"] == 6 * len(PRESETS)
         assert serial == parallel == cold
         monkeypatch.setattr(exporting, "augmented_variants", lambda *args: pytest.fail("Warm cache must not regenerate"))
         warm, warm_record = export(workers=2)
-        assert serial == warm and warm_record["cache_hits"] == 30 and warm_record["cache_errors"] == 0
-        assert warm_record["result"]["acceleration"]["cache_hits"] == 30
+        assert serial == warm and warm_record["cache_hits"] == 6 * len(PRESETS) and warm_record["cache_errors"] == 0
+        assert warm_record["result"]["acceleration"]["cache_hits"] == 6 * len(PRESETS)
     finally:
         jobs.shutdown()
 
@@ -550,7 +553,7 @@ def test_accelerated_export_decodes_each_training_source_once(reviewed_store, mo
                    "split": {"train": 100, "val": 0, "test": 0}, "augmentation": {"preset": "all", "copies": 3}}
         result = finish_folder_export(jobs, jobs.start("test", options))
         assert result["status"] == "completed", result
-        assert len(decoded) == 4 and result["result"]["augmented_images"] == 60
+        assert len(decoded) == 4 and result["result"]["augmented_images"] == 12 * len(PRESETS)
     finally:
         jobs.shutdown()
 
@@ -589,9 +592,10 @@ def test_accelerated_export_rebuilds_corrupt_cache_without_losing_boxes(reviewed
         assert damaged is not None
         warm = finish_folder_export(jobs, jobs.start("test", options))
         assert warm["status"] == "completed", warm
-        assert warm["cache_errors"] > 0 and warm["cache_misses"] == 5 and warm["cache_hits"] == 15
+        assert warm["cache_errors"] > 0 and warm["cache_misses"] == 1 and warm["cache_hits"] == 4 * len(PRESETS) - 1
         for record in (cold, warm):
-            assert record["result"]["integrity_check"]["annotations_checked"] == 12
+            manifest = json.loads((Path(record["result"]["directory"]) / "export_manifest.json").read_bytes())
+            assert record["result"]["integrity_check"]["annotations_checked"] == sum(entry["annotation_count"] for entry in manifest["items"])
         baseline = Path(cold["result"]["directory"])
         rebuilt = Path(warm["result"]["directory"])
         assert {path.relative_to(baseline): path.read_bytes() for path in baseline.rglob("*")
@@ -632,7 +636,7 @@ def test_accelerated_export_handles_unavailable_cache(reviewed_store):
                                     "split": {"train": 100, "val": 0, "test": 0},
                                     "augmentation": {"preset": "all"}}))
         assert result["status"] == "completed" and result["cache_errors"] > 0
-        assert result["cache_hits"] == 0 and result["cache_misses"] == 20
+        assert result["cache_hits"] == 0 and result["cache_misses"] == 4 * len(PRESETS)
     finally:
         jobs.shutdown()
 
@@ -661,8 +665,9 @@ def test_accelerated_export_does_not_reuse_stale_cache(reviewed_store, change):
             assert not list(reviewed_store.home.glob(".test_yolo_*.part"))
         else:
             assert changed["status"] == "completed", changed
-            assert changed["cache_hits"] == (15 if change == "annotation" else 0)
-            assert changed["cache_misses"] == (5 if change == "annotation" else 20)
+            expected_misses = len(PRESETS) + 6 if change == "annotation" else 4 * len(PRESETS)
+            assert changed["cache_misses"] == expected_misses
+            assert changed["cache_hits"] == 4 * len(PRESETS) - expected_misses
     finally:
         jobs.shutdown()
 
@@ -684,7 +689,7 @@ def test_export_acceleration_is_ordered_and_bounds_inflight_images():
     def values():
         for index in range(9):
             produced.append(index)
-            assert len(produced) - len(consumed) <= 2
+            assert len(produced) - len(consumed) <= 3
             yield index
 
     def process(value):
@@ -743,6 +748,287 @@ def test_export_cache_capacity_evicts_old_entries_and_keeps_recent(tmp_path):
     assert cache.load("b" * 64) is None
     assert cache.load("a" * 64) is not None and cache.load("c" * 64) is not None
     assert sum(path.stat().st_size for path in cache.root.glob("*.cache")) <= cache.max_bytes
+
+
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("format_name", ["yolo", "labelme"])
+def test_incremental_upgrade_reuses_verified_five_presets_without_regeneration(reviewed_store, monkeypatch, legacy, format_name):
+    import labelpilot.exporting as exporting
+
+    store, jobs = reviewed_store, ExportJobs(reviewed_store)
+    presets = [name for name in PRESETS if name not in GEOMETRIC_PRESETS]
+    options = {"destination": str(store.home), "format": format_name, "workers": 2, "reuse_cache": False,
+               "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "all", "presets": presets}}
+    try:
+        initial, _ = incremental_run(store, jobs, options)
+        root = Path(initial["result"]["directory"])
+        manifest_path = root / "export_manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        before = {entry["image"]: (root / entry["image"]).read_bytes() for entry in manifest["items"]}
+        if legacy:
+            for entry in manifest["items"]:
+                entry.pop("annotation_sha256", None)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        original = exporting.augmented_variants
+        generated = collections.Counter()
+
+        def generate(path, document, source_id, image_sha, settings, **arguments):
+            assert settings["preset"] in GEOMETRIC_PRESETS
+            generated[settings["preset"]] += 1
+            return original(path, document, source_id, image_sha, settings, **arguments)
+
+        with monkeypatch.context() as context:
+            context.setattr(exporting, "augmented_variants", generate)
+            upgraded, _ = incremental_run(store, jobs, {**options, "destination": str(root), "incremental": True,
+                                                       "update_augmentation": True, "augmentation": {"preset": "all"}})
+        assert upgraded["reused_export_images"] == 20
+        assert generated == {"mosaic": 4, "stitch": 4, "fold": 4}
+        assert upgraded["result"]["acceleration"]["reused_export_images"] == 20
+        assert upgraded["result"]["integrity_check"]["passed"]
+        assert all((root / name).read_bytes() == contents for name, contents in before.items())
+        clean, _ = incremental_run(store, jobs, {**options, "augmentation": {"preset": "all"}})
+        clean_root = Path(clean["result"]["directory"])
+        expected = {path.relative_to(clean_root): path.read_bytes() for path in clean_root.rglob("*")
+                    if path.is_file() and path.name != "export_manifest.json"}
+        assert expected == {path.relative_to(root): path.read_bytes() for path in root.rglob("*")
+                            if path.is_file() and path.name != "export_manifest.json"}
+    finally:
+        jobs.shutdown()
+
+
+@pytest.mark.parametrize("change", ["image", "label", "provenance", "revision", "seed", "engine"])
+def test_incremental_upgrade_regenerates_incompatible_or_damaged_presets(reviewed_store, change):
+    store, jobs = reviewed_store, ExportJobs(reviewed_store)
+    presets = [name for name in PRESETS if name not in GEOMETRIC_PRESETS]
+    options = {"destination": str(store.home), "reuse_cache": False,
+               "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "all", "presets": presets}}
+    try:
+        initial, _ = incremental_run(store, jobs, options)
+        root = Path(initial["result"]["directory"])
+        manifest_path = root / "export_manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        entry = next(entry for entry in manifest["items"] if entry.get("augmentation", {}).get("preset") == "gentle")
+        if change == "image":
+            (root / entry["image"]).write_bytes(b"corrupt image")
+        elif change == "label":
+            name = next(name for name in entry["files"] if name.startswith("labels/"))
+            (root / name).write_text("0 0.1 0.2 0.3 0.4")
+        elif change == "provenance":
+            entry["augmentation"]["operations"]["brightness"] += 0.01
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        elif change == "revision":
+            saved = payload(store, "human", "reviewed")
+            saved["document"]["shapes"][0]["points"][0][0] += 1
+            store.save("test", saved["item"]["id"], saved)
+        elif change == "engine":
+            manifest["augmentation"]["engine"] = "Pillow previous"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        upgraded, _ = incremental_run(store, jobs, {**options, "destination": str(root), "incremental": True,
+                                                   "update_augmentation": True,
+                                                   "augmentation": {"preset": "all", "seed": 43 if change == "seed" else 42}})
+        expected = 0 if change in ("seed", "engine") else 15 if change == "revision" else 19
+        assert upgraded["reused_export_images"] == expected
+        assert upgraded["result"]["integrity_check"]["passed"]
+        assert len(json.loads(manifest_path.read_bytes())["items"]) == 36
+    finally:
+        jobs.shutdown()
+
+
+def test_export_cache_shards_survive_expanding_the_selected_presets(reviewed_store, monkeypatch):
+    import labelpilot.exporting as exporting
+
+    jobs = ExportJobs(reviewed_store)
+    options = {"destination": str(reviewed_store.home), "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "all", "presets": ["gentle", "lighting"]}}
+    try:
+        initial = finish_folder_export(jobs, jobs.start("test", options))
+        assert initial["status"] == "completed", initial
+        original = exporting.augmented_variants
+
+        def generate(path, document, source_id, image_sha, settings, **arguments):
+            assert settings["preset"] not in ("gentle", "lighting")
+            return original(path, document, source_id, image_sha, settings, **arguments)
+
+        monkeypatch.setattr(exporting, "augmented_variants", generate)
+        expanded = finish_folder_export(jobs, jobs.start("test", {**options, "augmentation": {"preset": "all"}}))
+        assert expanded["status"] == "completed", expanded
+        assert expanded["cache_hits"] == 8 and expanded["cache_misses"] == 24
+        assert expanded["result"]["integrity_check"]["passed"]
+    finally:
+        jobs.shutdown()
+
+
+
+
+def test_export_cache_reads_legacy_whole_bundle_before_migrating(reviewed_store, monkeypatch):
+    import labelpilot.exporting as exporting
+    from labelpilot.export_acceleration import AugmentationCache, cache_key
+
+    jobs = ExportJobs(reviewed_store)
+    presets = [name for name in PRESETS if name not in GEOMETRIC_PRESETS]
+    options = {"destination": str(reviewed_store.home), "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "all", "presets": presets}}
+    try:
+        first = finish_folder_export(jobs, jobs.start("test", options))
+        assert first["status"] == "completed", first
+        root = reviewed_store.data / "export_cache"
+        bundles = collections.defaultdict(dict)
+        paths = list(root.glob("*.cache"))
+        for path in paths:
+            with zipfile.ZipFile(path) as archive:
+                metadata = json.loads(archive.read("manifest.json"))
+                record = metadata["variants"][0]
+                provenance = record[2]
+                bundles[provenance["source_id"]][provenance["preset"]] = (
+                    {"preset": provenance["preset"]}, record[0], archive.read("0.jpg"), record[1], provenance, 0)
+        for path in paths:
+            path.unlink()
+        cache = AugmentationCache(root)
+        plan = exporting.prepare_export(reviewed_store, "test", options)
+        for row in plan.rows:
+            current = reviewed_store.detail("test", row["id"])
+            document = exporting.output_document(plan, current["document"])
+            key = cache_key("test", row["id"], current["image_sha256"], document, plan.augmentation)
+            cache.save(key, [bundles[row["id"]][preset] for preset in presets])
+        monkeypatch.setattr(exporting, "augmented_variants", lambda *args, **kwargs: pytest.fail("Legacy bundle must be reused"))
+        migrated = finish_folder_export(jobs, jobs.start("test", options))
+        assert migrated["status"] == "completed", migrated
+        assert migrated["cache_hits"] == 20 and migrated["cache_misses"] == migrated["cache_errors"] == 0
+        assert len(list(root.glob("*.cache"))) == 24
+    finally:
+        jobs.shutdown()
+
+
+def test_export_cache_lru_keeps_byte_accounting_without_full_scans(tmp_path):
+    from collections import OrderedDict
+    from labelpilot.export_acceleration import AugmentationCache
+
+    class NoFullScan(OrderedDict):
+        def values(self):
+            pytest.fail("Cache accounting must not scan all entries")
+
+        def items(self):
+            pytest.fail("Eviction must not sort all entries")
+
+    cache = AugmentationCache(tmp_path / "cache")
+    variants = [({}, 1, b"image" * 100, {"shapes": []}, {}, 0)]
+    cache.save("a" * 64, variants)
+    size = cache.total_bytes
+    cache.max_bytes = size * 2
+    cache.entries = NoFullScan(cache.entries)
+    for identity in ("b", "a", "c", "d", "d"):
+        cache.save(identity * 64, variants)
+        assert cache.total_bytes == sum(path.stat().st_size for path in cache.root.glob("*.cache"))
+        assert cache.total_bytes <= cache.max_bytes
+    assert cache.load("c" * 64) is not None
+    cache.discard("c" * 64)
+    assert cache.total_bytes == size
+    restarted = AugmentationCache(cache.root, max_bytes=cache.max_bytes)
+    assert restarted.total_bytes == cache.total_bytes
+
+
+def test_export_acceleration_refills_workers_before_consumer_writes():
+    from labelpilot.export_acceleration import ExportAcceleration
+
+    prefetched = threading.Event()
+
+    def prepare(index):
+        if index == 2:
+            prefetched.set()
+        return index
+
+    with ExportAcceleration(2) as acceleration:
+        values = acceleration.map(prepare, range(4))
+        assert next(values) == 0
+        assert prefetched.wait(2), "A worker should prepare the next image while the consumer writes"
+        assert list(values) == [1, 2, 3]
+
+
+def test_decoded_export_sources_are_bounded_isolated_and_invalidate(tmp_path, monkeypatch):
+    from labelpilot import export_acceleration
+
+    sources = []
+    for index, color in enumerate(("red", "blue")):
+        path = tmp_path / f"{index}.png"
+        Image.new("RGB", (40, 30), color).save(path)
+        sources.append({"path": path, "sha256": digest(path), "document": {"imageWidth": 40, "imageHeight": 30}})
+    original = export_acceleration.augmentation_image
+    decoded = []
+
+    def decode(contents):
+        decoded.append(1)
+        return original(contents)
+
+    monkeypatch.setattr(export_acceleration, "augmentation_image", decode)
+    cache = export_acceleration.DecodedSourceCache(max_bytes=40 * 30 * 4)
+    try:
+        with cache.image(sources[0]) as image:
+            image.putpixel((0, 0), (0, 0, 0))
+        with cache.image(sources[0]) as image:
+            assert image.getpixel((0, 0)) == (255, 0, 0)
+        assert len(decoded) == 1
+        with cache.image(sources[1]):
+            pass
+        assert len(cache.entries) == 1 and cache.total_bytes == cache.max_bytes
+        with cache.image(sources[0]):
+            pass
+        assert len(decoded) == 3
+        Image.new("RGB", (40, 30), "green").save(sources[0]["path"])
+        with pytest.raises(Problem, match="来源图片已改变"):
+            cache.image(sources[0])
+        wrong = {**sources[1], "document": {"imageWidth": 41, "imageHeight": 30}}
+        with pytest.raises(Problem, match="读取期间发生变化"):
+            cache.image(wrong)
+    finally:
+        cache.close()
+    assert cache.total_bytes == 0 and not cache.entries
+
+
+
+
+def test_export_cache_replaces_growing_entry_without_evicting_itself(tmp_path):
+    from labelpilot.export_acceleration import AugmentationCache
+
+    cache = AugmentationCache(tmp_path / "cache")
+    small = [({}, 1, b"image" * 100, {"shapes": []}, {}, 0)]
+    larger = [({}, 1, b"image" * 180, {"shapes": []}, {}, 0)]
+    cache.save("a" * 64, small)
+    size = cache.total_bytes
+    cache.max_bytes = size * 2
+    cache.save("b" * 64, small)
+    cache.save("a" * 64, larger)
+    restored = cache.load("a" * 64)
+    assert restored is not None and restored[0][1] == larger[0][2]
+    assert cache.load("b" * 64) is None
+    assert cache.total_bytes == (cache.root / ("a" * 64 + ".cache")).stat().st_size
+    assert cache.total_bytes <= cache.max_bytes
+
+
+def test_decoded_export_sources_reject_changes_during_decode(tmp_path, monkeypatch):
+    from labelpilot import export_acceleration
+
+    path = tmp_path / "source.png"
+    Image.new("RGB", (40, 30), "red").save(path)
+    source = {"path": path, "sha256": digest(path), "document": {"imageWidth": 40, "imageHeight": 30}}
+    original = export_acceleration.augmentation_image
+
+    def changing(contents):
+        image = original(contents)
+        Image.new("RGB", (40, 30), "blue").save(path)
+        return image
+
+    monkeypatch.setattr(export_acceleration, "augmentation_image", changing)
+    cache = export_acceleration.DecodedSourceCache()
+    try:
+        with pytest.raises(Problem, match="读取期间发生变化"):
+            cache.image(source)
+        assert not cache.entries and cache.total_bytes == 0
+    finally:
+        cache.close()
 
 
 def test_folder_export_api_selection_security_and_labels_only(reviewed_store, monkeypatch):
@@ -926,6 +1212,10 @@ def test_augmentation_export_train_only_and_preservation(reviewed_store, dataset
                         shape["points"] = [[240 - point[0], 120 - point[1]] for point in shape["points"]]
                     else:
                         shape["points"] = [[120 - point[1], point[0]] for point in shape["points"]]
+            elif entry["augmentation"]["preset"] in GEOMETRIC_PRESETS:
+                geometry_inputs = [{"id": original_entry["id"], "document": store.detail("test", original_entry["id"])["document"]}
+                                   for original_entry in originals.values() if original_entry["split"] == "train"]
+                expected = geometry_document(geometry_inputs, entry["augmentation"]["operations"])[0]["shapes"]
             stem = Path(entry["image"]).stem
             if format_name == "labelme":
                 document = json.loads(archive.read(f"annotations/train/{stem}.json"))
@@ -1285,7 +1575,7 @@ def test_augmentation_missing_variant_aborts_export(store, monkeypatch, preset):
     assert not list((store.home / "exports").glob("*.zip"))
 
 
-@pytest.mark.parametrize("preset", PRESETS)
+@pytest.mark.parametrize("preset", [preset for preset in PRESETS if preset not in GEOMETRIC_PRESETS])
 @pytest.mark.parametrize("seed", [0, 1, 42, 4294967295])
 def test_augmented_raster_objects_remain_aligned_with_boxes(tmp_path, preset, seed):
     source = tmp_path / "asymmetric.png"
@@ -1585,7 +1875,9 @@ def test_incremental_warm_preview_avoids_rehash_but_checks_annotations(reviewed_
         assert calls and cold["incremental"]["skipped"] == 4
         calls.clear()
         warm = preview_export(store, "test", options)
-        assert not calls and warm == cold
+        assert not calls
+        assert {key: value for key, value in warm.items() if key != "capacity"} == {
+            key: value for key, value in cold.items() if key != "capacity"}
         human = next(entry for entry in manifest["items"] if entry["photo_id"] == "human" and "source_id" not in entry)
         label = root / human["image"].replace("images/", "labels/", 1)
         label.with_suffix(".txt").write_text("0 0.1 0.1 0.1 0.1\n", encoding="utf-8")
@@ -1593,10 +1885,148 @@ def test_incremental_warm_preview_avoids_rehash_but_checks_annotations(reviewed_
         assert changed["incremental"]["updated"] == 1
         source = Path(store.project("test").item(human["id"])["path"])
         Image.new("RGB", (240, 120), "red").save(source)
-        with pytest.raises(Problem, match="原图已改变"):
+        with pytest.raises(Problem, match="原图.*改变"):
             preview_export(store, "test", options)
     finally:
         jobs.shutdown()
+
+
+@pytest.mark.parametrize("originals", [6000, 12000])
+def test_folder_export_plan_has_no_fixed_image_limit_but_zip_stays_guarded(reviewed_store, monkeypatch, originals):
+    from labelpilot.exporting import prepare_export, validated_export_plan
+
+    store = reviewed_store
+    template = store.listing("test", include_documents=True)["items"][0]
+    rows = [{**template, "id": f"{index:024x}"} for index in range(originals)]
+    monkeypatch.setattr(store, "listing", lambda *args, **kwargs: {"items": rows, "filtered": len(rows)})
+    options = {"destination": str(store.home), "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "gentle", "copies": 3}}
+    plan, _ = validated_export_plan(store, "test", options, folder_export=True)
+    assert len(plan.rows) == originals
+    assert len(plan.rows) + plan.augmented_images == originals * 4 > 20000
+    with pytest.raises(Problem, match="10000|20000"):
+        prepare_export(store, "test", options)
+    assert not (store.home / "exports").exists()
+
+
+def test_incremental_preserves_exact_legacy_all_presets_until_explicit_update(reviewed_store):
+    store, jobs = reviewed_store, ExportJobs(reviewed_store)
+    legacy_presets = [name for name in PRESETS if name not in GEOMETRIC_PRESETS]
+    options = {"destination": str(store.home), "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "all", "presets": legacy_presets}}
+    try:
+        first, _ = incremental_run(store, jobs, options)
+        root = Path(first["result"]["directory"])
+        original_hash = digest(root / "export_manifest.json")
+        incremental = {**options, "destination": str(root), "incremental": True,
+                       "augmentation": {"preset": "all"}}
+        unchanged = preview_export(store, "test", incremental)
+        assert unchanged["images"] == unchanged["augmented_images"] == 0
+        assert unchanged["incremental"]["skipped"] == 4
+        assert unchanged["incremental"]["augmentation_preserved"]
+        assert unchanged["incremental"]["augmentation_presets"] == legacy_presets
+        assert not unchanged["incremental"]["augmentation_changed"]
+        assert unchanged["capacity"]["output_images"] == 0
+        assert unchanged["capacity"]["dataset_images"] == 24
+        assert unchanged["capacity"]["estimated_bytes"] >= (root / "export_manifest.json").stat().st_size
+        assert digest(root / "export_manifest.json") == original_hash
+        updated, preview = incremental_run(store, jobs, {**incremental, "update_augmentation": True})
+        assert preview["incremental"]["augmentation_changed"]
+        assert preview["images"] == 4 and preview["augmented_images"] == 32
+        assert updated["result"]["integrity_check"]["passed"]
+        manifest = json.loads((root / "export_manifest.json").read_bytes())
+        assert len(manifest["augmentation"]["presets"]) == 8
+        assert len(manifest["items"]) == 36
+    finally:
+        jobs.shutdown()
+
+
+@pytest.mark.parametrize("presets", [[], ["gentle", "gentle"], ["unknown"], [False], "gentle", None])
+def test_explicit_augmentation_presets_are_validated(presets):
+    with pytest.raises(Problem, match="方案列表"):
+        plan_augmentation({"split": {}, "augmentation": {"preset": "all", "presets": presets}})
+
+
+def test_composite_source_preview_is_parallel_cached_and_reports_progress(reviewed_store, monkeypatch):
+    store = reviewed_store
+    options = {"destination": str(store.home), "workers": 4, "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "mosaic"}}
+    original = Store.image_info
+    counter_lock = threading.Lock()
+    counts = {"reads": 0, "active": 0, "peak": 0}
+    stages = []
+
+    def observed(*args, **kwargs):
+        with counter_lock:
+            counts["reads"] += 1
+            counts["active"] += 1
+            counts["peak"] = max(counts["peak"], counts["active"])
+        try:
+            time.sleep(.04)
+            return original(*args, **kwargs)
+        finally:
+            with counter_lock:
+                counts["active"] -= 1
+
+    monkeypatch.setattr(Store, "image_info", observed)
+    first = preview_export(store, "test", options, progress=lambda *row: stages.append(row))
+    assert counts["reads"] == 4 and counts["peak"] > 1
+    assert any(stage == "校验多图增强训练来源" and done == total == 4 for stage, done, total, _ in stages)
+    second = preview_export(store, "test", options)
+    assert counts["reads"] == 4
+    assert second["preview_token"] == first["preview_token"]
+    changed = payload(store, "human", "reviewed")
+    changed["document"]["shapes"][0]["points"][0][0] += 1
+    store.save("test", changed["item"]["id"], changed)
+    reads_before = counts["reads"]
+    revised = preview_export(store, "test", options)
+    assert revised["preview_token"] != first["preview_token"]
+    assert counts["reads"] == reads_before
+    Image.new("RGB", (240, 120), "red").save(store.project("test").item(changed["item"]["id"])["path"])
+    with pytest.raises(Problem, match="改变"):
+        preview_export(store, "test", options)
+
+
+def test_export_image_cache_rejects_changes_during_read_and_different_expectations(tmp_path):
+    from labelpilot.incremental_export import ExportFileCache
+
+    path = tmp_path / "source.bin"
+    path.write_bytes(b"before")
+    cache = ExportFileCache(limit=1)
+    calls = []
+
+    def load():
+        calls.append(1)
+        return (240, 120, digest(path))
+
+    first = cache.image_info(path, ("expected",), load)
+    assert cache.image_info(path, ("expected",), load) == first and len(calls) == 1
+    cache.image_info(path, ("different expectation",), load)
+    assert len(calls) == 2 and len(cache.entries) == 1
+
+    def changed():
+        result = load()
+        path.write_bytes(b"changed contents")
+        return result
+
+    with pytest.raises(Problem, match="校验过程中发生变化"):
+        cache.image_info(path, ("unstable",), changed)
+    assert all(key[1] != ("unstable",) for key in cache.entries)
+
+
+def test_folder_capacity_is_advisory_and_reports_incremental_write_count(reviewed_store, monkeypatch):
+    from collections import namedtuple
+    from labelpilot import exporting
+
+    disk = namedtuple("Disk", "total used free")
+    monkeypatch.setattr(exporting.shutil, "disk_usage", lambda path: disk(100, 99, 1))
+    options = {"destination": str(reviewed_store.home), "split": {"train": 100, "val": 0, "test": 0},
+               "augmentation": {"preset": "gentle"}}
+    preview = preview_export(reviewed_store, "test", options)
+    capacity = preview["capacity"]
+    assert capacity["output_images"] == capacity["dataset_images"] == 8
+    assert capacity["estimated_bytes"] > 1 and capacity["free_bytes"] == 1
+    assert capacity["warning"] and preview["blocking_issue"] is None
 
 
 def test_export_preview_matches_manifest_and_rejects_changed_revision(reviewed_store):

@@ -5,7 +5,9 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
+from pathlib import Path
 
 from .exporting import DatasetFolder, validated_export_plan, write_members
 from .export_acceleration import AugmentationCache, ExportAcceleration, export_workers
@@ -16,7 +18,10 @@ from .store import Problem, Store, now
 
 class ExportSnapshot(Store):
     def __init__(self, store, project_id, checkpoint=None):
+        if not hasattr(store, "export_file_cache"):
+            store.export_file_cache = ExportFileCache()
         self.__dict__.update(store.__dict__)
+        self.source_checkpoint = checkpoint
         self.lock = threading.RLock()
         self.connection = sqlite3.connect(":memory:")
         self.connection.row_factory = sqlite3.Row
@@ -41,6 +46,15 @@ class ExportSnapshot(Store):
     @contextmanager
     def connect(self):
         yield self.connection
+
+    def image_info(self, project, item, *, verify_image=False):
+        path = Path(item["path"])
+        if not path.is_file() or not path.resolve().is_relative_to(project.root):
+            raise Problem("原图不存在或路径已改变", 409)
+        context = (str(project.root), item["width"], item["height"], item["image_sha256"], verify_image)
+        return self.export_file_cache.image_info(
+            path, context, lambda: Store.image_info(self, project, item, verify_image=verify_image),
+            self.source_checkpoint)
 
 
 class ExportCancelled(Exception):
@@ -93,6 +107,7 @@ class ExportJobs:
                       "destination": str(destination), "completed": 0, "total": 0, "percent": 0,
                       "current_image": "", "created_at": now(), "updated_at": now(), "workers": workers,
                       "cache_enabled": reuse_cache, "cache_hits": 0, "cache_misses": 0, "cache_errors": 0,
+                      "reused_export_images": 0,
                       "elapsed_seconds": 0, "images_per_second": 0, "remaining_seconds": None}
             self.records[job_id] = record
             while len(self.records) > 50:
@@ -120,18 +135,26 @@ class ExportJobs:
         cleanup_warning = None
         started = time.monotonic()
         writing_started = None
+        acceleration = None
+        rate_samples = deque()
 
         def checkpoint():
             if self.stop.is_set():
                 raise ExportCancelled()
 
         def progress(completed, total, image):
-            elapsed = max(0.001, time.monotonic() - writing_started)
-            speed = completed / elapsed
+            timestamp = time.monotonic()
+            if not rate_samples:
+                rate_samples.append((writing_started, 0))
+            while len(rate_samples) > 1 and timestamp - rate_samples[1][0] >= 30:
+                rate_samples.popleft()
+            speed = (completed - rate_samples[0][1]) / max(0.001, timestamp - rate_samples[0][0])
+            if timestamp - rate_samples[-1][0] >= 1:
+                rate_samples.append((timestamp, completed))
             self.update(job_id, completed=completed, total=total, percent=min(99, int(completed * 100 / total)),
                         current_image=image, elapsed_seconds=round(time.monotonic() - started, 1),
                         images_per_second=round(speed, 2), remaining_seconds=round((total - completed) / speed),
-                        **(cache.stats() if cache else {}))
+                        **(acceleration.stats() if acceleration else {}))
 
         try:
             checkpoint()
@@ -143,8 +166,9 @@ class ExportJobs:
                 except FileExistsError:
                     target_lock = None
                     raise Problem("该数据集已有增量导出锁；请等待其他任务完成。若上次异常退出，请先检查恢复目录再移除锁", 409)
-            snapshot = ExportSnapshot(self.store, project_id)
-            plan, fingerprints = validated_export_plan(snapshot, project_id, options, checkpoint=checkpoint)
+            snapshot = ExportSnapshot(self.store, project_id, checkpoint)
+            plan, fingerprints = validated_export_plan(snapshot, project_id, options, checkpoint=checkpoint,
+                                                       folder_export=True)
             incremental = plan.incremental
             checkpoint()
             destination = directory(str(destination))
@@ -191,7 +215,8 @@ class ExportJobs:
                       "cleanup_warning": cleanup_warning,
                        "integrity_check": manifest.get("integrity_check"), "acceleration": manifest.get("acceleration")}
             self.update(job_id, status="completed", percent=100, result=result, current_image="", remaining_seconds=0,
-                        elapsed_seconds=round(time.monotonic() - started, 1), **(cache.stats() if cache else {}))
+                        elapsed_seconds=round(time.monotonic() - started, 1),
+                        **(acceleration.stats() if acceleration else {}))
         except Exception as exc:
             cleanup_error = None
             if incremental and getattr(incremental, "recovery_required", False):

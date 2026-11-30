@@ -8,6 +8,7 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageOps, __version__ as pillo
 
 from .store import Problem
 from .tasks import is_rotated_box
+from .augmentation_geometry import AugmentationSources, GEOMETRIC_PRESETS, geometry_document, geometry_plan, render_geometry, source_signature
 
 
 MAX_COPIES = 3
@@ -41,6 +42,7 @@ PRESETS = {
         "rotation": True,
     },
 }
+PRESETS.update(GEOMETRIC_PRESETS)
 
 
 OCR_PRESETS = {
@@ -78,8 +80,8 @@ def augmentation_presets(task_type="detect"):
                for name, preset in available.items()]
     description = ("OCR 轻量、光照变化、轻度画质扰动三种方案分别从原图生成，不连续叠加；不镜像、不旋转、不裁切，PNG 输出。"
                    "细小文字请抽查增强后是否仍然清晰，无法保证所有原图增强后均适合训练。" if task_type == "ocr" else
-                   "轻量通用、光照变化、画质扰动、水平翻转、图片旋转五种方案分别从原图生成，不连续叠加。"
-                   "含镜像、旋转和模糊：文字、方向有含义或特别小的目标请谨慎，不适合时改选单一方案。")
+                   "原有五种方案及马赛克、拼接、折角遮挡共八种方案分别生成，不连续叠加。"
+                   "多图仅使用已审核训练图，折角按可见区域更新标签。含镜像、旋转、缩小和遮挡，请抽查小目标。")
     presets.append({"id": "all", "name": "全部 OCR 方案（分别生成）" if task_type == "ocr" else "全部方案（分别生成）",
                     "preset_count": len(available), "description": description})
     return {"presets": presets, "max_copies": MAX_COPIES}
@@ -89,7 +91,7 @@ def plan_augmentation(options, task_type="detect"):
     settings = options.get("augmentation")
     if settings is None:
         return None
-    if not isinstance(settings, dict) or set(settings) - {"preset", "copies", "seed"}:
+    if not isinstance(settings, dict) or set(settings) - {"preset", "presets", "copies", "seed"}:
         raise Problem("增强设置必须包含 preset，以及可选的 copies、seed", 422)
     available = task_presets(task_type)
     preset = settings.get("preset")
@@ -107,7 +109,11 @@ def plan_augmentation(options, task_type="detect"):
         raise Problem("数据增强必须勾选包含图片，否则增强标注无法配对", 422)
     if not options.get("reviewed_only", True):
         raise Problem("数据增强仅支持已人工确认的标注，请勾选只导出已人工确认", 422)
-    presets = list(available) if preset == "all" else [preset]
+    presets = settings.get("presets", list(available) if preset == "all" else [preset])
+    if (not isinstance(presets, list) or not presets or
+            any(not isinstance(name, str) or name not in available for name in presets) or
+            len(set(presets)) != len(presets) or preset != "all" and presets != [preset]):
+        raise Problem("增强方案列表必须包含当前任务支持的不重复方案，单一方案不能混入其他方案", 422)
     return {"preset": preset, "presets": presets, "copies": copies, "variants_per_image": copies * len(presets),
             "seed": seed, "scope": "train_only",
             "keep_originals": True, "algorithm_version": 1, "engine": f"Pillow {pillow_version}",
@@ -121,7 +127,9 @@ def rotation_angles(source_id, source_sha256, settings):
     return angles
 
 
-def validate_augmented_sample(source, augmented, contents, settings, provenance):
+def validate_augmented_sample(source, augmented, contents, settings, provenance, sources=None):
+    if settings["preset"] in GEOMETRIC_PRESETS:
+        return validate_geometric_sample(source, augmented, contents, settings, provenance, sources)
     def reject(reason):
         raise Problem(f"增强标注一致性校验失败：{reason}；已中止导出，不会丢弃对象或自动修框", 422)
 
@@ -191,17 +199,63 @@ def augmentation_image(path):
     return original
 
 
-def augmented_variants(path, document, source_id, source_sha256, settings):
+def photometric_provenance(source_id, source_sha256, settings, index):
+    preset = ALL_PRESETS[settings["preset"]]
+    material = f"labelpilot-augmentation-v1:{settings['seed']}:{source_id}:{source_sha256}:{settings['preset']}:{index}"
+    generator = random.Random(int.from_bytes(hashlib.sha256(material.encode()).digest(), "big"))
+    operations = {key: round(generator.uniform(*preset[key]), 6) for key in ("brightness", "contrast", "color")}
+    operations.update(horizontal_flip=preset.get("horizontal_flip", False),
+                      blur_radius=round(generator.uniform(*preset.get("blur", (0, 0))), 6),
+                      jpeg_quality=generator.randint(*preset.get("jpeg_quality", (100, 100) if settings["output"] == "PNG" else (95, 95))))
+    if preset.get("rotation"):
+        operations["rotation_degrees"] = rotation_angles(source_id, source_sha256, settings)[index - 1]
+    return {"source_id": source_id, "source_sha256": source_sha256, "preset": settings["preset"],
+            "variant": index, "operations": operations, "algorithm_version": settings["algorithm_version"],
+            "engine": settings["engine"]}
+
+
+def restored_variant(document, source_id, source_sha256, settings, index, contents, provenance, sources=None):
+    if settings["preset"] in GEOMETRIC_PRESETS:
+        sources = geometry_sources(document, source_id, source_sha256, sources)
+        augmented, expected = geometric_provenance(sources, source_id, source_sha256, settings, index)
+    else:
+        expected = photometric_provenance(source_id, source_sha256, settings, index)
+        augmented = copy.deepcopy(document)
+        width, height = document["imageWidth"], document["imageHeight"]
+        operations = expected["operations"]
+        angle = operations.get("rotation_degrees", 0)
+        for shape in augmented["shapes"]:
+            if operations["horizontal_flip"]:
+                shape["points"] = [[width - point[0], point[1]] for point in shape["points"]]
+            if angle == 90:
+                shape["points"] = [[point[1], width - point[0]] for point in shape["points"]]
+            elif angle == 180:
+                shape["points"] = [[width - point[0], height - point[1]] for point in shape["points"]]
+            elif angle == 270:
+                shape["points"] = [[height - point[1], point[0]] for point in shape["points"]]
+        if angle in (90, 270):
+            augmented["imageWidth"], augmented["imageHeight"] = height, width
+    if provenance != expected:
+        raise Problem("历史增强参数或来源已变化，不能复用", 409)
+    augmented["checked"] = False
+    augmented["labelpilot"] = {"status": "draft", "human_reviewed": False,
+                               "image_sha256": hashlib.sha256(contents).hexdigest(), "augmentation": provenance}
+    if isinstance(augmented.get("preannotation"), dict):
+        augmented["preannotation"].update(human_reviewed=False, negative_sample_confirmed=False,
+                                         status="augmentation_unreviewed")
+    return index, contents, augmented, provenance
+
+
+def augmented_variants(path, document, source_id, source_sha256, settings, sources=None, source_loader=None):
+    if settings["preset"] in GEOMETRIC_PRESETS:
+        yield from geometric_variants(path, document, source_id, source_sha256, settings, sources, source_loader)
+        return
     preset = ALL_PRESETS[settings["preset"]]
     angles = rotation_angles(source_id, source_sha256, settings) if preset.get("rotation") else None
     original = path if isinstance(path, Image.Image) else augmentation_image(path)
     for index in range(1, settings["copies"] + 1):
-        seed_material = f"labelpilot-augmentation-v1:{settings['seed']}:{source_id}:{source_sha256}:{settings['preset']}:{index}"
-        generator = random.Random(int.from_bytes(hashlib.sha256(seed_material.encode()).digest(), "big"))
-        operations = {key: round(generator.uniform(*preset[key]), 6) for key in ("brightness", "contrast", "color")}
-        operations.update(horizontal_flip=preset.get("horizontal_flip", False),
-                          blur_radius=round(generator.uniform(*preset.get("blur", (0, 0))), 6),
-                          jpeg_quality=generator.randint(*preset.get("jpeg_quality", (100, 100) if settings["output"] == "PNG" else (95, 95))))
+        provenance = photometric_provenance(source_id, source_sha256, settings, index)
+        operations = provenance["operations"]
         image = ImageEnhance.Brightness(original).enhance(operations["brightness"])
         image = ImageEnhance.Contrast(image).enhance(operations["contrast"])
         image = ImageEnhance.Color(image).enhance(operations["color"])
@@ -241,9 +295,6 @@ def augmented_variants(path, document, source_id, source_sha256, settings):
             else:
                 image.save(buffer, format="JPEG", quality=operations["jpeg_quality"], subsampling=0)
             contents = buffer.getvalue()
-        provenance = {"source_id": source_id, "source_sha256": source_sha256,
-                      "preset": settings["preset"], "variant": index, "operations": operations,
-                      "algorithm_version": settings["algorithm_version"], "engine": settings["engine"]}
         augmented["checked"] = False
         augmented["labelpilot"] = {"status": "draft", "human_reviewed": False,
                                    "image_sha256": hashlib.sha256(contents).hexdigest(), "augmentation": provenance}
@@ -251,3 +302,87 @@ def augmented_variants(path, document, source_id, source_sha256, settings):
             augmented["preannotation"].update(human_reviewed=False, negative_sample_confirmed=False,
                                              status="augmentation_unreviewed")
         yield index, contents, augmented, provenance
+
+
+def geometry_sources(document, source_id, source_sha256, sources):
+    if sources is None:
+        sources = [{"id": source_id, "sha256": source_sha256,
+                    "revision": document.get("labelpilot", {}).get("revision", 0), "document": document}]
+    try:
+        sources = sources if isinstance(sources, AugmentationSources) else AugmentationSources(sources)
+    except ValueError as error:
+        raise Problem(str(error), 422) from error
+    anchor = sources.by_id.get(source_id)
+    if anchor is None or anchor["sha256"] != source_sha256 or anchor["document"] != document:
+        raise Problem("增强主图与来源快照不一致，已中止导出", 422)
+    return sources
+
+
+def geometric_provenance(sources, source_id, source_sha256, settings, variant):
+    plan = geometry_plan(sources, source_id, source_sha256, settings, variant)
+    augmented, hidden = geometry_document(sources, plan)
+    provenance = {"source_id": source_id, "source_sha256": source_sha256, "preset": settings["preset"],
+                  "variant": variant, "algorithm_version": settings["algorithm_version"], "engine": settings["engine"],
+                  "geometry_version": 1, "source_pool_sha256": source_signature(sources),
+                  "operations": plan, "hidden_shapes": hidden,
+                  "sources": [{"id": identity, "sha256": sources.by_id[identity]["sha256"],
+                               "revision": sources.by_id[identity]["revision"]}
+                              for identity in sorted({entry["id"] for entry in plan["placements"]})]}
+    return augmented, provenance
+
+
+def geometric_variants(path, document, source_id, source_sha256, settings, sources=None, source_loader=None):
+    sources = geometry_sources(document, source_id, source_sha256, sources)
+
+    def load(source):
+        if source["id"] == source_id and isinstance(path, Image.Image):
+            return path.copy()
+        location = path if source["id"] == source_id else source["path"]
+        if isinstance(location, Image.Image):
+            return location.copy()
+        if source_loader:
+            return source_loader(source)
+        with open(location, "rb") as stream:
+            contents = stream.read()
+        if hashlib.sha256(contents).hexdigest() != source["sha256"]:
+            raise Problem("合成增强来源图片已改变，请重新审核和预检", 409)
+        return augmentation_image(io.BytesIO(contents))
+
+    for index in range(1, settings["copies"] + 1):
+        try:
+            augmented, provenance = geometric_provenance(sources, source_id, source_sha256, settings, index)
+            with render_geometry(sources, provenance["operations"], load) as image, io.BytesIO() as buffer:
+                image.save(buffer, format=settings["output"], **({"quality": 95, "subsampling": 0} if settings["output"] == "JPEG" else {}))
+                contents = buffer.getvalue()
+        except ValueError as error:
+            raise Problem(f"几何增强无法安全生成：{error}", 422) from error
+        augmented["checked"] = False
+        augmented["labelpilot"] = {"status": "draft", "human_reviewed": False,
+                                   "image_sha256": hashlib.sha256(contents).hexdigest(), "augmentation": provenance}
+        if isinstance(augmented.get("preannotation"), dict):
+            augmented["preannotation"].update(human_reviewed=False, negative_sample_confirmed=False,
+                                             status="augmentation_unreviewed")
+        yield index, contents, augmented, provenance
+
+
+def validate_geometric_sample(source, augmented, contents, settings, provenance, sources=None):
+    try:
+        sources = geometry_sources(source, provenance["source_id"], provenance["source_sha256"], sources)
+        variant = provenance["variant"]
+        if type(variant) is not int or not 1 <= variant <= settings["copies"]:
+            raise ValueError("副本编号无效")
+        expected, operations = geometric_provenance(sources, provenance["source_id"], provenance["source_sha256"], settings, variant)
+        if provenance != operations or augmented["shapes"] != expected["shapes"]:
+            raise ValueError("来源、几何变换、遮挡记录、标签或属性不匹配")
+        size = (expected["imageWidth"], expected["imageHeight"])
+        if (augmented.get("imageWidth"), augmented.get("imageHeight")) != size:
+            raise ValueError("标注尺寸与合成画布不一致")
+        with Image.open(io.BytesIO(contents)) as image:
+            image.load()
+            if image.size != size or image.getexif().get(274, 1) != 1 or image.format != settings["output"]:
+                raise ValueError("增强图片尺寸、编码或方向不匹配")
+        if augmented.get("labelpilot", {}).get("image_sha256") != hashlib.sha256(contents).hexdigest():
+            raise ValueError("图片指纹不匹配")
+    except (ValueError, KeyError, TypeError, OSError, StopIteration) as error:
+        raise Problem(f"增强标注一致性校验失败：{error}；已中止导出", 422) from error
+    return len(expected["shapes"])

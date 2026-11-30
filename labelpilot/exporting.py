@@ -8,16 +8,18 @@ import re
 import shutil
 import uuid
 import zipfile
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from PIL import Image
 
 from .augmentation import augmentation_image, augmented_variants, plan_augmentation, validate_augmented_sample
+from .augmentation_geometry import AugmentationSources, GEOMETRIC_PRESETS, source_signature
 from .ocr import detection_entries, finish_ocr_export, verify_ocr_annotation, write_ocr_annotation
-from .export_acceleration import cache_key
-from .incremental_export import file_stamp, load_incremental, record_entry
+from .export_acceleration import ExportAcceleration, cache_key, export_workers
+from .incremental_export import annotation_content_hash, file_stamp, load_incremental, record_entry
 from .cleaning import clean_selection
 from .store import Problem, Project, digest, now, read_annotation_snapshot, source_group
 from .tasks import EXPORT_FORMATS, HAND_COUNT, HAND_KEYPOINTS, HAND_SKELETON, is_rotated_box, model_labels, polygon_area, semantic_mask
@@ -134,6 +136,7 @@ class ExportPlan:
     augmentation: Optional[dict] = None
     output_task: Optional[str] = None
     incremental: Optional[object] = None
+    augmentation_sources: Optional[list] = None
 
     @property
     def augmented_images(self):
@@ -173,7 +176,7 @@ def output_project(plan):
 
 
 def prepare_export(store, project_id, options, *, include_documents=False, checkpoint=None, progress=None,
-                   allow_empty_cleaning=False):
+                   allow_empty_cleaning=False, folder_export=False):
     project = store.project(project_id)
     output_task = options.get("output_task")
     if output_task is not None and (project.task_type not in ("detect", "segment") or output_task not in ("detect", "segment")):
@@ -203,9 +206,20 @@ def prepare_export(store, project_id, options, *, include_documents=False, check
         options = {**options, "split": {key: split[key] for key in (*SPLIT_NAMES, "seed", "unit")} if split else None,
                    "augmentation": {key: previous_augmentation[key] for key in ("preset", "copies", "seed")}
                    if previous_augmentation else None}
-    augmentation = plan_augmentation(options, project.task_type)
-    if incremental and incremental.multi_project and augmentation != incremental.manifest.get("augmentation"):
-        raise Problem("目标增强算法或图像引擎版本不同，不能跨项目重建；请完整导出到新目录", 422)
+    update_augmentation = options.get("update_augmentation", False)
+    if type(update_augmentation) is not bool:
+        raise Problem("更新已有增强配置开关必须为布尔值", 422)
+    augmentation_options = options
+    if incremental and (incremental.multi_project or not update_augmentation):
+        previous_augmentation = incremental.manifest.get("augmentation")
+        augmentation_options = {**options, "split": incremental.manifest.get("split_config"),
+                                "augmentation": {key: previous_augmentation[key]
+                                                 for key in ("preset", "presets", "copies", "seed")}
+                                if previous_augmentation else None}
+        incremental.augmentation_preserved = True
+    augmentation = plan_augmentation(augmentation_options, project.task_type)
+    if incremental and incremental.augmentation_preserved and augmentation != incremental.manifest.get("augmentation"):
+        raise Problem("目标增强算法或图像引擎版本不同，无法原样沿用；请明确更新增强配置或完整导出到新目录", 422)
     batch = options.get("batch")
     if batch is None:
         batch = ""
@@ -213,13 +227,13 @@ def prepare_export(store, project_id, options, *, include_documents=False, check
         raise Problem("批次必须为文本", 422)
     if progress:
         progress("读取已保存标注", 0, 0, "")
-    listing = store.listing(project_id, batch=batch, limit=1000000,
+    listing = store.listing(project_id, batch=batch, limit=len(project.items),
                             include_documents=(include_documents or bool(incremental)) and not clean)
     rows = [item for item in listing["items"] if item["status"] == "reviewed" or
             (not reviewed_only and item["status"] in ("imported", "predicted", "draft"))]
     if not rows:
         raise Problem("所选范围没有符合条件的标注。默认仅导出已人工确认的图片", 422)
-    if len(rows) > 10000 and not incremental:
+    if len(rows) > 10000 and not incremental and not folder_export:
         raise Problem("请按批次导出，每次不超过 10000 张", 422)
     cleaning = None
     if clean:
@@ -233,14 +247,70 @@ def prepare_export(store, project_id, options, *, include_documents=False, check
         rows = incremental.bind_sources(store, project, rows, checkpoint)
     assignments, split_config, split_counts = plan_splits(rows, options, incremental) if rows else ({}, None, None)
     plan = ExportPlan(project, format_name, batch, reviewed_only, include_images, rows,
-                      listing["filtered"] - len(rows), assignments, split_config, split_counts, cleaning, augmentation, output_task)
+                      listing["filtered"] - len(rows), assignments, split_config, split_counts, cleaning, augmentation, output_task,
+                      incremental=incremental)
+    if not folder_export and not incremental and len(rows) + plan.augmented_images > 20000:
+        raise Problem("增强后每次导出最多 20000 张，请减少副本数量或按批次导出", 422)
+    plan = prepare_augmentation_sources(store, plan, checkpoint, progress, options.get("workers", 0))
     if incremental:
         plan = incremental.select(store, plan, checkpoint)
-    if len(plan.rows) > 10000:
+    if len(plan.rows) > 10000 and not folder_export:
         raise Problem("本次新增或修改超过 10000 张，请按批次增量导出", 422)
-    if len(plan.rows) + plan.augmented_images > 20000:
+    if len(plan.rows) + plan.augmented_images > 20000 and not folder_export:
         raise Problem("增强后每次导出最多 20000 张，请减少副本数量或按批次导出", 422)
     return plan
+
+
+def prepare_augmentation_sources(store, plan, checkpoint=None, progress=None, workers=0):
+    if not plan.augmentation or not any(GEOMETRIC_PRESETS.get(preset, {}).get("source_count", 1) > 1
+                                        for preset in plan.augmentation["presets"]):
+        return plan
+    training = [row for row in plan.rows if plan.assignments[row["id"]] == "train"]
+    if plan.incremental:
+        canonical = {}
+        for row in training:
+            identity = plan.incremental.export_id(row)
+            if identity not in canonical or row["id"] not in plan.incremental.deduplicated_rows:
+                canonical[identity] = row
+        training = list(canonical.values())
+        missing = {entry["id"] for entry in plan.incremental.originals.values() if entry["split"] == "train"}
+        missing -= {plan.incremental.export_id(row) for row in training}
+        changed_existing = any(
+            row["id"] not in plan.incremental.deduplicated_rows
+            and plan.incremental.export_id(row) in plan.incremental.originals
+            and plan.incremental.originals[plan.incremental.export_id(row)]["revision"] != row.get("version", 0)
+            for row in training)
+        if missing and (not plan.incremental.multi_project or changed_existing):
+            raise Problem("多图增强增量合并需选择包含全部历史训练原图的范围，以同步依赖图片；请扩大批次范围或完整导出到新目录", 422)
+    sources = []
+
+    def check_image(row):
+        if hasattr(store, "source_checkpoint"):
+            store.image_info(plan.project, plan.project.item(row["id"]))
+        return row
+
+    if progress:
+        progress("校验多图增强训练来源", 0, len(training), "")
+    with ExportAcceleration(export_workers(workers), checkpoint=checkpoint) as acceleration:
+        for index, row in enumerate(acceleration.map(check_image, sorted(training, key=lambda entry: entry["id"])), 1):
+            acceleration.checkpoint()
+            current = store.detail(plan.project.id, row["id"])
+            if current["status"] != "reviewed" or current["version"] != row.get("version", 0):
+                raise Problem("多图增强来源审核状态或版本发生变化，请重新预检", 409)
+            document = current["document"]
+            validate_export_document(store, plan.project, document, current["width"], current["height"], current["status"])
+            path = Path(plan.project.item(row["id"])["path"])
+            sources.append({"id": row["id"], "sha256": current["image_sha256"], "revision": current["version"],
+                            "document": output_document(plan, document), "path": path, "stat": file_stamp(path)})
+            if progress:
+                progress("校验多图增强训练来源", index, len(training), row["photo_id"])
+    if progress:
+        progress("建立多图增强依赖索引", 0, 0, "")
+    sources = AugmentationSources(sources)
+    signature = source_signature(sources)
+    for row in training:
+        row["augmentation_input_sha256"] = signature
+    return replace(plan, augmentation_sources=sources)
 
 
 def cleaning_summary(excluded):
@@ -256,7 +326,7 @@ def cleaning_summary(excluded):
 
 def export_fingerprint(plan, sources):
     item_versions = [
-        (row["id"], row.get("export_id"), row["photo_id"], row.get("version", 0), row["status"], row["source_group"],
+        (row["id"], row.get("export_id"), row.get("augmentation_input_sha256"), row["photo_id"], row.get("version", 0), row["status"], row["source_group"],
          row["image_sha256"], plan.assignments[row["id"]], sources.get(row["id"])) for row in plan.rows
     ]
     snapshot = (plan.project.id, plan.project.names, plan.format_name, plan.batch, plan.reviewed_only,
@@ -280,10 +350,54 @@ def preview_export(store, project_id, options, *, checkpoint=None, progress=None
     snapshot = ExportSnapshot(store, project_id, checkpoint)
     try:
         plan = prepare_export(snapshot, project_id, options, include_documents=True, allow_empty_cleaning=True,
-                              checkpoint=checkpoint, progress=progress)
-        return describe_export(snapshot, plan, checkpoint=checkpoint, progress=progress)
+                              checkpoint=checkpoint, progress=progress, folder_export=bool(options.get("destination")))
+        result = describe_export(snapshot, plan, checkpoint=checkpoint, progress=progress)
+        if options.get("destination"):
+            result["capacity"] = export_capacity(plan, options["destination"], checkpoint, progress)
+        return result
     finally:
         snapshot.connection.close()
+
+
+def export_capacity(plan, destination, checkpoint=None, progress=None):
+    estimated = 65536
+    if plan.incremental:
+        estimated += plan.incremental.manifest_bytes
+        estimated += sum(record.get("size", 0) for record in plan.incremental.manifest.get("metadata_files", {}).values()
+                         if isinstance(record, dict) and type(record.get("size")) is int and record["size"] > 0)
+    for index, row in enumerate(plan.rows):
+        if checkpoint:
+            checkpoint()
+        if progress:
+            progress("估算本次写入空间", index, len(plan.rows), row["photo_id"])
+        item = plan.project.item(row["id"])
+        document = row.get("document") or {}
+        pixels = (document.get("imageWidth") or item.get("width") or 0) * (document.get("imageHeight") or item.get("height") or 0)
+        source_bytes = Path(item["path"]).stat().st_size if plan.include_images else 0
+        variants = plan.augmentation["variants_per_image"] if plan.augmentation and plan.assignments[row["id"]] == "train" else 0
+        estimated += source_bytes + variants * max(source_bytes, pixels * 3 + 4096)
+        estimated += (1 + variants) * (len(json.dumps(document, ensure_ascii=False).encode("utf-8")) + 16384)
+        if plan.project.task_type == "ocr":
+            estimated += pixels * 3 * len(document.get("shapes", [])) * (1 + variants)
+        elif plan.project.task_type == "semantic":
+            estimated += pixels * (1 + variants)
+    if progress:
+        progress("估算本次写入空间", len(plan.rows), len(plan.rows), "")
+    available = None
+    try:
+        root = Path(destination).expanduser().resolve()
+        while not root.exists() and root != root.parent:
+            root = root.parent
+        available = shutil.disk_usage(root).free
+    except OSError:
+        pass
+    writing = len(plan.rows) + plan.augmented_images
+    retained = sum(entry.get("source_id", entry["id"]) not in plan.incremental.changed
+                   for entry in plan.incremental.manifest["items"]) if plan.incremental else 0
+    return {"output_images": writing, "dataset_images": retained + writing, "estimated_bytes": estimated,
+            "free_bytes": available, "approximate": True,
+            "warning": "可用空间低于保守估算，请确认目标磁盘容量；实际压缩体积可能不同"
+            if available is not None and available < estimated else None}
 
 
 def describe_export(store, plan, *, checkpoint=None, progress=None):
@@ -310,6 +424,7 @@ def describe_export(store, plan, *, checkpoint=None, progress=None):
         document = plan.project.normalize_labels(document)
         if not isinstance(document, dict):
             raise Problem(f"{row['photo_id']} 的标注格式无效", 422)
+        row["document"] = document
         width, height = document.get("imageWidth"), document.get("imageHeight")
         if any(type(value) not in (int, float) or not 0 < value or
                (type(value) is float and not value.is_integer()) for value in (width, height)):
@@ -380,8 +495,8 @@ def export_project(store, project_id, options):
         return write_archive(store, plan, fingerprints)
 
 
-def validated_export_plan(store, project_id, options, *, checkpoint=None):
-    plan = prepare_export(store, project_id, options, checkpoint=checkpoint)
+def validated_export_plan(store, project_id, options, *, checkpoint=None, folder_export=False):
+    plan = prepare_export(store, project_id, options, checkpoint=checkpoint, folder_export=folder_export)
     fingerprints = {}
     expected = options.get("preview_token")
     for row in plan.rows:
@@ -601,7 +716,7 @@ def verify_export_annotation(archive, format_name, project, document, image_name
                 reject("COCO 关键点或可见性不一致")
 
 
-def checked_variants(document, source_id, source_sha256, settings, variants, checkpoint=None):
+def checked_variants(document, source_id, source_sha256, settings, variants, checkpoint=None, sources=None):
     produced = 0
     for index, contents, augmented, provenance in variants:
         if checkpoint:
@@ -610,7 +725,7 @@ def checked_variants(document, source_id, source_sha256, settings, variants, che
                 or provenance.get("source_id") != source_id or provenance.get("source_sha256") != source_sha256):
             raise Problem("增强副本编号或来源不一致，已中止导出", 422)
         produced += 1
-        shape_count = validate_augmented_sample(document, augmented, contents, settings, provenance)
+        shape_count = validate_augmented_sample(document, augmented, contents, settings, provenance, sources)
         yield settings, index, contents, augmented, provenance, shape_count
     if produced != settings["copies"]:
         raise Problem("增强副本数量缺失，已中止导出", 422)
@@ -651,33 +766,80 @@ def prepare_export_rows(store, plan, fingerprints, checkpoint, acceleration):
         variants = []
         if plan.augmentation and plan.assignments[row["id"]] == "train":
             augmentation = plan.augmentation
-            settings_list = [{**augmentation, "preset": preset} for preset in augmentation["presets"]]
             cache = acceleration.cache if acceleration else None
-            key = cache_key(plan.project.id, row["id"], current["image_sha256"], document, augmentation) if cache else None
-            cached = cache.load(key) if cache else None
-            if cached is not None:
-                try:
-                    if len(cached) != augmentation["variants_per_image"]:
-                        raise Problem("缓存副本数量不匹配", 422)
-                    for offset, settings in enumerate(settings_list):
-                        start = offset * settings["copies"]
-                        variants.extend(checked_variants(document, row["id"], current["image_sha256"], settings,
-                                                         cached[start:start + settings["copies"]], check))
-                except (Problem, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
-                    if check:
-                        check()
-                    cache.discard(key)
-                    variants = []
-                else:
-                    cache.record(True, len(variants))
-                    return row, current, document, source_contents, variants
-            with augmentation_image(io.BytesIO(source_contents)) as original:
-                for settings in settings_list:
-                    generated = augmented_variants(original, document, row["id"], current["image_sha256"], settings)
-                    variants.extend(checked_variants(document, row["id"], current["image_sha256"], settings, generated, check))
-            if cache:
-                cache.record(False, len(variants))
-                cache.save(key, variants)
+            legacy_settings = ({**augmentation, "source_pool_sha256": row["augmentation_input_sha256"]}
+                               if row.get("augmentation_input_sha256") else augmentation)
+            legacy_key = cache_key(plan.project.id, row["id"], current["image_sha256"], document, legacy_settings) if cache else None
+            legacy_loaded, legacy = False, None
+            with ExitStack() as context:
+                original = None
+                for offset, preset in enumerate(augmentation["presets"]):
+                    settings = {**augmentation, "preset": preset}
+                    sources = plan.augmentation_sources if preset in GEOMETRIC_PRESETS and preset != "fold" else None
+                    independent = {key: value for key, value in settings.items()
+                                   if key not in ("presets", "variants_per_image")}
+                    if sources is not None:
+                        independent["source_pool_sha256"] = row["augmentation_input_sha256"]
+                    key = cache_key(plan.project.id, row["id"], current["image_sha256"], document, independent) if cache else None
+                    cached = cache.load(key) if cache else None
+                    selected = None
+                    if cached is not None:
+                        try:
+                            selected = list(checked_variants(document, row["id"], current["image_sha256"], settings,
+                                                             cached, check, sources))
+                        except (Problem, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
+                            if check:
+                                check()
+                            cache.discard(key)
+                    if selected is not None:
+                        cache.record(True, len(selected))
+                        variants.extend(selected)
+                        continue
+                    reused = (plan.incremental.augmentation_variants(plan, row, document, current["image_sha256"],
+                                                                     settings, check, sources)
+                              if plan.incremental else None)
+                    if reused is not None:
+                        try:
+                            selected = list(checked_variants(document, row["id"], current["image_sha256"], settings,
+                                                             reused, check, sources))
+                        except (Problem, ValueError, KeyError, TypeError, IndexError, OSError):
+                            if check:
+                                check()
+                        else:
+                            if acceleration:
+                                acceleration.record_reuse(len(selected))
+                    if selected is None and cache:
+                        if not legacy_loaded:
+                            legacy = cache.load(legacy_key)
+                            legacy_loaded = True
+                        if legacy is not None:
+                            start = offset * settings["copies"]
+                            try:
+                                if len(legacy) != augmentation["variants_per_image"]:
+                                    raise Problem("缓存副本数量不匹配", 422)
+                                selected = list(checked_variants(document, row["id"], current["image_sha256"], settings,
+                                                                 legacy[start:start + settings["copies"]], check, sources))
+                            except (Problem, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
+                                if check:
+                                    check()
+                                cache.discard(legacy_key)
+                                legacy = None
+                            else:
+                                cache.record(True, len(selected))
+                    if selected is None:
+                        if original is None:
+                            original = context.enter_context(augmentation_image(io.BytesIO(source_contents)))
+                        arguments = {"sources": sources} if sources is not None else {}
+                        if sources is not None and acceleration:
+                            arguments["source_loader"] = acceleration.sources.image
+                        generated = augmented_variants(original, document, row["id"], current["image_sha256"], settings, **arguments)
+                        selected = list(checked_variants(document, row["id"], current["image_sha256"], settings,
+                                                         generated, check, sources))
+                        if cache:
+                            cache.record(False, len(selected))
+                    variants.extend(selected)
+                    if cache:
+                        cache.save(key, selected)
         return row, current, document, source_contents, variants
 
     return acceleration.map(prepare, inputs()) if acceleration else map(prepare, inputs())
@@ -730,8 +892,11 @@ def write_members(store, plan, archive, fingerprints, *, checkpoint=None, progre
             filename = PurePosixPath(image_name).name
         manifest["items"].append({"photo_id": row["photo_id"], "id": export_id, "status": current["status"],
                                    "revision": current["version"], "sha256": current["image_sha256"],
+                                   "source_annotation_sha256": annotation_content_hash(current["document"]),
                                    "source_project": plan.project.id, "source_item": item_id,
                                    "source_group": item["source_group"], "image": image_name, "split": subset})
+        if row.get("augmentation_input_sha256"):
+            manifest["items"][-1]["augmentation_input_sha256"] = row["augmentation_input_sha256"]
         group = split_group(row, unit)
         if group is not None:
             manifest["items"][-1]["split_group"] = group
@@ -749,7 +914,7 @@ def write_members(store, plan, archive, fingerprints, *, checkpoint=None, progre
         if verify_annotations:
             verify_export_annotation(archive, format_name, project, source_document, image_name, subset,
                                      split_config, coco_documents, len(manifest["items"]), annotation_offset)
-        if augmentation:
+        if augmentation and not hasattr(archive, "root"):
             if hashlib.sha256(archive.read(image_name)).hexdigest() != current["image_sha256"]:
                 raise Problem("原图副本指纹与已保存标注不一致，已中止导出", 409)
         if verify or augmentation:
@@ -767,7 +932,8 @@ def write_members(store, plan, archive, fingerprints, *, checkpoint=None, progre
             extension = "png" if settings["output"] == "PNG" else "jpg"
             variant_name = f"images/train/{Path(filename).stem}__aug_{preset}_{index}.{extension}"
             archive.writestr(variant_name, contents)
-            if hashlib.sha256(archive.read(variant_name)).hexdigest() != augmented["labelpilot"]["image_sha256"]:
+            if (not hasattr(archive, "root")
+                    and hashlib.sha256(archive.read(variant_name)).hexdigest() != augmented["labelpilot"]["image_sha256"]):
                 raise Problem("增强图片回读指纹不匹配，已中止导出", 422)
             manifest["items"].append({"photo_id": row["photo_id"], "id": variant_id, "status": "augmented",
                                       "revision": 0, "sha256": augmented["labelpilot"]["image_sha256"],
@@ -785,6 +951,11 @@ def write_members(store, plan, archive, fingerprints, *, checkpoint=None, progre
             record_entry(archive, manifest["items"][-1], member_offset)
             if progress:
                 progress(len(manifest["items"]), len(rows) + augmented_images, variant_id)
+    for source in plan.augmentation_sources or []:
+        if checkpoint:
+            checkpoint()
+        if not source["path"].is_file() or file_stamp(source["path"]) != source["stat"]:
+            raise Problem("多图增强来源图片在导出期间发生变化，已中止导出", 409)
     write_configuration(archive, plan, manifest)
     if format_name == "paddleocr":
         try:
@@ -810,7 +981,7 @@ def write_members(store, plan, archive, fingerprints, *, checkpoint=None, progre
                                                   "unique_archive_paths"]}
     if acceleration:
         manifest["acceleration"] = {"workers": acceleration.workers, "cache_enabled": acceleration.cache is not None,
-                                    **(acceleration.cache.stats() if acceleration.cache else {})}
+                                    **acceleration.stats()}
     archive.writestr("export_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return manifest
 

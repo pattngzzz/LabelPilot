@@ -1044,7 +1044,7 @@ async function openModelBrowser(mode, target="modelPath") {
   element("modelBrowserDrive").innerHTML='<option value="">磁盘位置</option>';
   element("modelBrowserPath").value="";
   element("modelBrowserTitle").textContent=ocr ? "选择本机 OCR 模型" : mode==="folder" ? "选择模型文件夹" : "选择本机模型文件";
-  element("modelBrowserHelp").textContent=ocr ? "与 YOLO 使用同一文件浏览器。点击文件夹进入，选择 inference 推理文件或当前模型文件夹；也可粘贴文件 / 文件夹地址后点击前往。" : mode==="folder" ? "打开目标文件夹，点击下方“选择此文件夹并查找模型”，再从结果中明确选择一个 .pt 文件。" : "点击文件夹进入，点击 .pt 文件选择；仅读取路径，不上传或加载文件。";
+  element("modelBrowserHelp").textContent=ocr ? "按后缀显示 OCR 推理文件，支持自定义名称。点击 .pdiparams 等文件选择；同目录须有配套配置和计算图，多个模型请明确选择具体文件。也可粘贴文件 / 文件夹地址。" : mode==="folder" ? "打开目标文件夹，点击下方“选择此文件夹并查找模型”，再从结果中明确选择一个 .pt 文件。" : "点击文件夹进入，点击 .pt 文件选择；仅读取路径，不上传或加载文件。";
   element("searchModelFolder").textContent=ocr ? "选择此模型文件夹" : "选择此文件夹并查找模型";
   element("searchModelFolder").hidden=mode!=="folder";
   element("modelBrowserDialog").showModal();
@@ -1340,6 +1340,7 @@ function renderExportPreview(data, options) {
     notes.push(change.split_policy);
     if (change.multi_project) notes.push('多项目合并：同图复用 ' + change.deduplicated + ' 张，保留所有来源记录');
     if (change.settings_preserved) notes.push('沿用目标数据集的划分和增强配置，不采用当前窗口的对应设置');
+    else if (change.augmentation_preserved) notes.push(`沿用目标增强配置（${change.augmentation_presets.length} 种方案），不自动加入新方案`);
     if (change.new_classes?.length) notes.push('类别表将追加：' + change.new_classes.join('、'));
     if (change.augmentation_changed) notes.push('增强配置与旧数据集不同：已有训练图将按新配置重建，并移除失效增强副本');
   } else if (options.incremental) notes.push('所选位置没有已有数据集，将建立首次完整导出');
@@ -1347,6 +1348,12 @@ function renderExportPreview(data, options) {
   if (data.unreviewed) notes.push(`${data.unreviewed} 张待审核`);
   if (data.group_count) notes.push(`${data.group_count} 个分组`);
   if (data.augmented_images) notes.push(`训练集将额外生成 ${data.augmented_images} 张增强图`);
+  if (data.capacity) {
+    const capacity = data.capacity;
+    notes.push(`本次写入 ${capacity.output_images.toLocaleString()} 张，完成后共 ${capacity.dataset_images.toLocaleString()} 张；文件夹导出无固定张数上限`);
+    notes.push(`本次临时写入空间保守估算 ${(capacity.estimated_bytes / 1024 ** 3).toFixed(2)} GiB${capacity.free_bytes === null ? "（无法读取可用空间）" : `，目标盘可用 ${(capacity.free_bytes / 1024 ** 3).toFixed(2)} GiB`}；不含增强缓存，实际压缩体积可能不同`);
+    if (capacity.warning) notes.push(capacity.warning);
+  }
   if (state.dirty) notes.push("当前画布有未保存的修改，预检使用已保存版本");
   setExportPreviewStatus(notes.join(" · "));
 
@@ -1481,8 +1488,14 @@ function updateExportPreview() {
   const summary = element("exportSplitSummary");
   const clean = element("cleanDataset").checked;
   const mergeProjects = element("exportMergeProjects");
-  mergeProjects.disabled = clean || !element("exportIncremental").checked || element("exportFormat").value !== "paddleocr";
+  const crossProjectSupported = taskUi.type() === "ocr" && element("exportFormat").value === "paddleocr"
+    || taskUi.type() === "detect" && element("exportFormat").value === "yolo" && element("exportOutputTask").value === "detect";
+  mergeProjects.disabled = clean || !element("exportIncremental").checked || !crossProjectSupported;
   if (mergeProjects.disabled) mergeProjects.checked = false;
+  element("includeImages").disabled = mergeProjects.checked;
+  if (mergeProjects.checked) element("includeImages").checked = true;
+  element("exportUpdateAugmentation").disabled = clean || !element("exportIncremental").checked || mergeProjects.checked;
+  if (element("exportUpdateAugmentation").disabled) element("exportUpdateAugmentation").checked = false;
   element("reviewedOnly").disabled = clean || mergeProjects.checked;
   if (clean || mergeProjects.checked) element("reviewedOnly").checked = true;
   element("createExport").textContent = clean ? "导出清洗版到文件夹" : "导出到文件夹";
@@ -1503,6 +1516,8 @@ function updateExportPreview() {
   catch (error) { setExportPreviewStatus(error.message, true); return; }
 
   const options = {format:element("exportFormat").value, batch:element("exportBatch").value,
+    destination:element("exportDestination").value, workers:Number(element("exportWorkers").value),
+    update_augmentation:element("exportUpdateAugmentation").checked,
     ...(element("exportIncremental").checked ? {incremental:true, merge_projects:mergeProjects.checked, destination:element("exportDestination").value} : {}),
     ...(["detect","segment"].includes(taskUi.type()) ? {output_task:element("exportOutputTask").value} : {}),
     reviewed_only:element("reviewedOnly").checked, include_images:element("includeImages").checked, clean, split, augmentation};
@@ -1533,6 +1548,7 @@ async function openExportDialog(clean=false) {
   element("exportProgressDetail").hidden = true;
   try { element("exportDestination").value = localStorage.getItem("labelpilot-export-directory") || ""; } catch {}
   element("cleanDataset").checked = clean;
+  element("exportUpdateAugmentation").checked = false;
   if (clean) {
     element("augmentationPreset").value = "none";
     const format = element("exportFormat");
@@ -2100,6 +2116,7 @@ function renderExportJob(job) {
     }
     if (job.workers) detail.textContent += ` · ${job.workers} 路并行`;
     if (job.cache_hits) detail.textContent += ` · 已复用 ${job.cache_hits} 张增强缓存`;
+    if (job.reused_export_images) detail.textContent += ` · 已复用旧增强 ${job.reused_export_images} 张`;
     if (job.cache_errors) detail.textContent += " · 部分缓存不可用，已重新生成并校验";
     status.textContent = job.status === "finalizing" ? "正在写入类别表和清单、完成校验…" : "正在写入图片和标注并校验完整性…";
   }
@@ -2116,6 +2133,7 @@ function renderExportJob(job) {
     detail.textContent = `100% · 保存位置：${result.directory}` +
       (job.elapsed_seconds ? ` · 用时 ${job.elapsed_seconds} 秒` : "") +
       (job.cache_hits ? ` · 复用增强 ${job.cache_hits} 张` : "") +
+      (job.reused_export_images ? ` · 复用旧增强 ${job.reused_export_images} 张` : "") +
       (job.cache_errors ? " · 缓存异常部分已重新生成并校验" : "");
   } else if (["failed", "cancelled"].includes(job.status)) {
     status.dataset.error = "true";
@@ -2311,7 +2329,7 @@ listen("jobsList","click",async event=>{const button=event.target.closest("[data
 for (const id of ["railExport", "exportButton"]) listen(id, "click", () => openExportDialog());
 listen("cleanButton", "click", () => openExportDialog(true));
 listen("cleanupDuplicates", "click", cleanupDuplicates);
-for (const id of ["exportIncremental", "exportMergeProjects", "exportFormat", "exportOutputTask", "exportBatch", "reviewedOnly", "includeImages", "cleanDataset", "splitDataset",
+for (const id of ["exportIncremental", "exportMergeProjects", "exportUpdateAugmentation", "exportWorkers", "exportFormat", "exportOutputTask", "exportBatch", "reviewedOnly", "includeImages", "cleanDataset", "splitDataset",
   "exportSplitUnit", "splitTrain", "splitVal", "splitTest", "splitSeed", "augmentationPreset", "augmentationCopies", "augmentationSeed"]) listen(id, "input", () => {
   element("exportResult").textContent = "";
   element("exportProgress").hidden = true;
