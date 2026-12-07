@@ -73,7 +73,7 @@ def browse(path, suffixes=(".pt",), *, names=None):
             "files": sorted(files, key=lambda item: item["name"].lower()), "partial": partial, "search": False}
 
 
-def search(path):
+def search(path, suffixes=(".pt",)):
     path = directory(path)
     pending = [path]
     files = []
@@ -94,7 +94,7 @@ def search(path):
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             pending.append(Path(entry.path))
-                        elif entry.name.lower().endswith(".pt") and entry.is_file(follow_symlinks=False):
+                        elif entry.name.lower().endswith(suffixes) and entry.is_file(follow_symlinks=False):
                             model = weight(entry)
                             model["name"] = str(Path(entry.path).relative_to(path))
                             files.append(model)

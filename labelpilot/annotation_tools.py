@@ -5,21 +5,188 @@ import math
 import re
 from pathlib import Path, PurePosixPath
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageChops
 
-from .tasks import MAX_MASK_PIXELS, mask_shape, polygon_area
+from .augmentation_geometry import shape_pixels
+from .tasks import MAX_MASK_PIXELS, mask_shape, paint_semantic_region, polygon_area
 
 from .evaluation import iou
+from .multitask import task_context, task_project
 from .store import Problem, source_group
 
 
 FRAME_NAME = re.compile(r"^(.*?)([0-9]+)$")
 PROPAGATION_TARGETS = ("unstarted", "draft", "imported", "predicted")
+CONTAINMENT_MIN_FRACTION = 0.90
+CONTAINMENT_MIN_AREA_RATIO = 2
 
 
 def box_bounds(shape):
     xs, ys = zip(*shape["points"])
     return min(xs), min(ys), max(xs), max(ys)
+
+
+def paint_bounds(shape):
+    left, top, right, bottom = box_bounds(shape)
+    radius = shape.get("radius", 0) if shape["shape_type"] == "brush" else 0
+    return math.floor(left - radius), math.floor(top - radius), math.floor(right + radius) + 1, math.floor(bottom + radius) + 1
+
+
+def can_touch(first, second):
+    return first[0] < second[2] and second[0] < first[2] and first[1] < second[3] and second[1] < first[3]
+
+
+def visible_instance_pixels(shapes, width, height):
+    instances = []
+    for shape in shapes:
+        image, bounds = shape_pixels(shape, width, height)
+        if image is not None:
+            with image:
+                pixels = np.asarray(image, dtype=bool)
+            area = int(np.count_nonzero(pixels))
+            if area:
+                instances.append((area, shape["label"], bounds, pixels))
+    instances.sort(key=lambda instance: instance[0])
+
+    for area, label, bounds, pixels in instances:
+        left, top, right, bottom = bounds
+        visible = pixels.copy()
+        for smaller_area, smaller_label, smaller_bounds, smaller in instances:
+            if smaller_area * CONTAINMENT_MIN_AREA_RATIO > area:
+                break
+            if smaller_label == label or not can_touch(bounds, smaller_bounds):
+                continue
+            smaller_left, smaller_top, smaller_right, smaller_bottom = smaller_bounds
+            overlap_left, overlap_top = max(left, smaller_left), max(top, smaller_top)
+            overlap_right, overlap_bottom = min(right, smaller_right), min(bottom, smaller_bottom)
+            region = np.s_[overlap_top - top:overlap_bottom - top, overlap_left - left:overlap_right - left]
+            foreground = smaller[overlap_top - smaller_top:overlap_bottom - smaller_top,
+                                 overlap_left - smaller_left:overlap_right - smaller_left]
+            covered = np.count_nonzero(pixels[region] & foreground)
+            if covered >= CONTAINMENT_MIN_FRACTION * smaller_area:
+                visible[region] &= ~foreground
+        yield label, bounds, visible
+
+
+def semantic_from_instances(store, project_id, item_id, payload):
+    project = store.project(project_id)
+    if project.task_type != "multitask":
+        raise Problem("从实例生成需要同图的实例分割和语义分割任务", 422)
+    semantic_project = task_project(project, "semantic")
+    current = store.detail(project_id, item_id)
+    if any(payload.get(key) != current[key] for key in ("version", "image_sha256", "source_fingerprint")):
+        raise Problem("原图或标注版本已变化，请重新打开图片", 409)
+    tasks = current["document"]["tasks"]
+    instance = tasks.get("segment")
+    if not instance or instance["status"] != "reviewed":
+        raise Problem("请先审核同图的实例分割", 422)
+    semantic = tasks["semantic"]
+    if semantic["status"] == "reviewed":
+        raise Problem("当前语义分割已审核", 409)
+
+    width, height = current["width"], current["height"]
+    replace = payload.get("replace_existing", False)
+    if type(replace) is not bool:
+        raise Problem("替换语义层必须为布尔值", 422)
+    existing = [] if replace else payload.get("shapes")
+    document = {**semantic["document"], "shapes": existing}
+    store.validate(semantic_project, document, width, height, "draft", False)
+    instance_shapes = instance["document"]["shapes"]
+    source_revision = instance["document"].get("labelpilot", {}).get("revision", current["version"])
+    if not instance_shapes:
+        return {"shapes": [], "conflicts": None, "conflict_pixels": 0}
+
+    occupied = Image.new("L", (width, height))
+    for shape in existing:
+        if shape["shape_type"] != "rectangle":
+            paint_semantic_region(occupied, shape, 255)
+    available = np.asarray(occupied) == 0
+    labels = np.zeros((height, width), dtype=np.uint8)
+    class_ids = {label: class_id for class_id, label in enumerate(project.names, 1)}
+    for label, (left, top, right, bottom), pixels in visible_instance_pixels(instance_shapes, width, height):
+        area = np.s_[top:bottom, left:right]
+        region = labels[area]
+        class_id = class_ids[label]
+        foreground = pixels & available[area]
+        conflicts = foreground & (region != 0) & (region != class_id)
+        region[foreground] = class_id
+        region[conflicts] = 255
+
+    generated = []
+    source_labels = {shape["label"] for shape in instance_shapes}
+    for class_id, label in enumerate(project.names, 1):
+        if label in source_labels:
+            geometry = mask_shape(Image.fromarray((labels == class_id).astype(np.uint8) * 255))
+            if geometry:
+                generated.append({**geometry, "label": label, "instance_source": {"revision": source_revision}})
+    store.validate(semantic_project, {**document, "shapes": existing + generated}, width, height, "draft", False)
+    conflicts = labels == 255
+    return {"shapes": generated, "conflicts": mask_shape(Image.fromarray(conflicts.astype(np.uint8) * 255)),
+            "conflict_pixels": int(np.count_nonzero(conflicts))}
+
+
+def edit_semantic_mask(store, project_id, item_id, payload):
+    project = store.project(project_id)
+    current = store.detail(project_id, item_id)
+    project, current = task_context(project, current, payload)
+    if project.task_type != "semantic":
+        raise Problem("画笔修补掩膜仅用于语义分割", 422)
+    if any(payload.get(key) != current[key] for key in ("version", "image_sha256", "source_fingerprint")):
+        raise Problem("原图或标注版本已变化，请重新打开图片", 409)
+    width, height = current["width"], current["height"]
+    shapes = payload.get("shapes")
+    stroke = payload.get("stroke")
+    if not isinstance(stroke, dict) or stroke.get("shape_type") != "brush":
+        raise Problem("笔刷轨迹无效", 422)
+    document = {**current["document"], "shapes": shapes}
+    store.validate(project, document, width, height, "draft", False)
+    store.validate(project, {**document, "shapes": [stroke]}, width, height, "draft", False)
+    selected = payload.get("selected")
+    if selected is not None and (type(selected) is not int or not 0 <= selected < len(shapes)
+                                 or shapes[selected].get("erase") or shapes[selected]["shape_type"] == "rectangle"):
+        raise Problem("请重新选择要修补的掩膜", 422)
+
+    erasing = stroke.get("erase", False)
+    stroke_box = paint_bounds(stroke)
+    legacy = [(index, shape, paint_bounds(shape)) for index, shape in enumerate(shapes) if shape.get("erase")]
+    updated = []
+    selected_after = None
+    for index, shape in enumerate(shapes):
+        if shape.get("erase"):
+            continue
+        if shape["shape_type"] != "rectangle":
+            box = paint_bounds(shape)
+            old_erasers = [eraser for position, eraser, area in legacy if position > index and can_touch(area, box)]
+            use_stroke = (index == selected and (not erasing or can_touch(stroke_box, box))
+                          or erasing and selected is None and can_touch(stroke_box, box))
+            if old_erasers or use_stroke:
+                pixels = Image.new("L", (width, height))
+                paint_semantic_region(pixels, shape, 255)
+                original = pixels.copy()
+                for eraser in old_erasers:
+                    paint_semantic_region(pixels, eraser, 0)
+                if use_stroke:
+                    paint_semantic_region(pixels, stroke, 0 if erasing else 255)
+                if ImageChops.difference(original, pixels).getbbox():
+                    geometry = mask_shape(pixels)
+                    if geometry is None:
+                        continue
+                    shape = {key: value for key, value in shape.items()
+                             if key not in ("radius", "erase", "rotation", "rotation_shape_type")}
+                    shape.update(geometry)
+        if index == selected:
+            selected_after = len(updated)
+        updated.append(shape)
+
+    if selected is None and not erasing:
+        pixels = Image.new("L", (width, height))
+        paint_semantic_region(pixels, stroke, 255)
+        geometry = mask_shape(pixels)
+        if geometry:
+            selected_after = len(updated)
+            updated.append({"label": stroke["label"], **geometry})
+    return {"shapes": updated, "selected": selected_after, "changed": updated != shapes}
 
 
 def filename_frame(item):

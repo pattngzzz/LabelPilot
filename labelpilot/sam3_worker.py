@@ -79,7 +79,8 @@ class Sam3Runtime:
             result = self.processor.add_geometric_prompt(box, True, state)
             masks, scores = result.get("masks"), result.get("scores")
             if masks is not None and scores is not None:
-                result = mask_candidates(masks.detach().cpu().numpy(), scores.detach().cpu().numpy(), image.width, image.height, threshold)
+                result = box_mask_candidates(masks.detach().cpu().numpy(), scores.detach().cpu().numpy(),
+                                             image.width, image.height, threshold, target)
                 candidates.extend({**candidate, "source_index": target["source_index"]} for candidate in result["candidates"])
         return {"candidates": candidates, "width": image.width, "height": image.height}
 
@@ -118,6 +119,40 @@ def mask_candidates(masks, scores, width, height, threshold):
     return {"candidates": candidates, "width": width, "height": height}
 
 
+def box_mask_candidates(masks, scores, width, height, threshold, target):
+    if not target.get("semantic"):
+        return mask_candidates(masks, scores, width, height, threshold)
+
+    import numpy as np
+    from PIL import Image
+    from labelpilot.tasks import MAX_MASK_PIXELS, mask_shape
+
+    if width * height > MAX_MASK_PIXELS:
+        raise ValueError("语义掩膜最多支持 3200 万像素")
+    scores = np.asarray(scores).reshape(-1)
+    if len(masks) != len(scores):
+        raise ValueError("SAM3 返回的掩膜数量与分数不一致")
+    left, top, right, bottom = map(math.ceil, target["box"])
+    merged = np.zeros((bottom - top, right - left), dtype=bool)
+    kept_scores = []
+    for mask, score in zip(masks, scores):
+        if not math.isfinite(score) or score < threshold:
+            continue
+        mask = np.asarray(mask).reshape(mask.shape[-2:])
+        if mask.shape != (height, width):
+            raise ValueError("SAM3 返回的掩膜尺寸与原图不一致")
+        foreground = mask[top:bottom, left:right] > 0
+        if foreground.any():
+            merged |= foreground
+            kept_scores.append(float(score))
+    candidates = []
+    if kept_scores:
+        shape = mask_shape(Image.fromarray(merged.astype("uint8") * 255))
+        shape["points"] = [[x + left, y + top] for x, y in shape["points"]]
+        candidates.append({**shape, "score": max(kept_scores)})
+    return {"candidates": candidates, "width": width, "height": height}
+
+
 class OnnxRuntime:
     def __init__(self, directory, device):
         from labelpilot.sam3_onnx import Sam3OnnxRuntime
@@ -135,7 +170,7 @@ class OnnxRuntime:
         candidates = []
         for target in targets:
             masks, scores, _, _ = self.model.predict(image_path, target["prompt"], threshold, box=target["box"], encoded=encoded)
-            result = mask_candidates(masks, scores, width, height, threshold)
+            result = box_mask_candidates(masks, scores, width, height, threshold, target)
             candidates.extend({**candidate, "source_index": target["source_index"]} for candidate in result["candidates"])
         return {"candidates": candidates, "width": width, "height": height}
 

@@ -10,10 +10,11 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from labelpilot.annotation_tools import edit_semantic_mask
 from labelpilot.exporting import export_project, preview_export
 from labelpilot.export_jobs import ExportJobs
 from labelpilot.store import Problem, Store, atomic_json
-from labelpilot.tasks import HAND_COUNT, mask_shape
+from labelpilot.tasks import HAND_COUNT, mask_shape, semantic_mask
 
 
 def project_with_image(tmp_path, task, classes=None):
@@ -401,16 +402,18 @@ def test_ocr_augmentation_catalog_is_task_specific(tmp_path):
     from labelpilot.server import create_app
 
     with TestClient(create_app(tmp_path / "workspace")) as client:
-        for task, presets in (("ocr", OCR_PRESETS), ("detect", PRESETS), ("segment", PRESETS)):
+        text_presets = {*OCR_PRESETS, "horizontal", "rotation", "mosaic", "stitch", "fold"}
+        for task in ("ocr", "multitask", "detect", "segment", "hand_pose", "semantic"):
+            presets = text_presets if task in ("ocr", "multitask") else PRESETS
             response = client.get("/api/augmentation-presets", params={"task_type": task})
             assert response.status_code == 200
             catalog = response.json()["presets"]
             assert {entry["id"] for entry in catalog} == {*presets, "all"}
-            assert catalog[-1]["preset_count"] == len(presets)
-        assert client.get("/api/augmentation-presets", params={"task_type": "semantic"}).status_code == 422
+            assert catalog[-1]["preset_count"] == 8
+        assert client.get("/api/augmentation-presets", params={"task_type": "unknown"}).status_code == 422
 
 
-@pytest.mark.parametrize("task,preset", [("ocr", "horizontal"), ("ocr", "rotation"), ("ocr", "gentle"),
+@pytest.mark.parametrize("task,preset", [("ocr", "gentle"),
                                          ("detect", "ocr_gentle"), ("segment", "ocr_quality")])
 def test_ocr_augmentation_rejects_cross_task_presets(tmp_path, task, preset):
     store, project, item = project_with_image(tmp_path, task, ["text"])
@@ -445,6 +448,8 @@ def test_ocr_augmentation_preserves_shapes_text_crops_and_original_splits(tmp_pa
     originals = {row["id"]: Path(row["path"]).read_bytes() for row in project.items}
     options = {"format": format_name, "split": {"train": 50, "val": 25, "test": 25, "seed": 42},
                "augmentation": {"preset": preset, "copies": 1, "seed": 123}}
+    if preset == "all":
+        options["augmentation"]["presets"] = ["ocr_gentle", "ocr_lighting", "ocr_quality"]
     expected_augmented = 6 if preset == "all" else 2
     preview = preview_export(store, project.id, options)
     assert preview["augmented_images"] == expected_augmented
@@ -499,6 +504,53 @@ def test_ocr_augmentation_preserves_shapes_text_crops_and_original_splits(tmp_pa
         assert current["version"] == snapshots[row["id"]]["version"]
         assert current["document"] == snapshots[row["id"]]["document"]
         assert Path(row["path"]).read_bytes() == originals[row["id"]]
+
+
+@pytest.mark.parametrize("format_name", ["paddleocr", "labelme"])
+def test_ocr_all_eight_augmentation_schemes_keep_valid_text_targets(tmp_path, format_name):
+    from PIL import ImageDraw, ImageEnhance
+    from labelpilot.ocr import recognition_crop
+
+    store, project, item = project_with_image(tmp_path, "ocr")
+    image = Image.new("RGB", (80, 60), "white")
+    ImageDraw.Draw(image).polygon([(7, 11), (12, 11), (12, 20), (38, 20), (38, 26), (7, 26)], fill="black")
+    image.save(project.item(item)["path"])
+    store.rescan(project.id)
+    source = reviewed(store, project, item, [
+        ocr_shape("wide", points=[[1, 1], [79, 59]]),
+        ocr_shape("tiny", points=[[40, 30], [42, 32]]),
+    ])["document"]
+    result = export_project(store, project.id, {"format": format_name, "split": {"train": 100, "val": 0, "test": 0},
+        "augmentation": {"preset": "all", "seed": 42}})
+    with zipfile.ZipFile(store.home / "exports" / result["filename"]) as archive:
+        manifest = json.loads(archive.read("export_manifest.json"))
+        variants = {entry["augmentation"]["preset"]: entry for entry in manifest["items"] if "augmentation" in entry}
+        assert len(variants) == 8
+        for preset, entry in variants.items():
+            stem = Path(entry["image"]).stem
+            document = json.loads(archive.read(f"annotations/train/{stem}.json"))
+            wide = document["shapes"][0]
+            assert wide["text_raw"] == "wide"
+            if preset == "fold":
+                assert wide["readability"] == "partial" and wide["value_decimal"] is None
+            if preset in ("horizontal", "rotation"):
+                assert wide["points"] != source["shapes"][0]["points"]
+            if format_name != "paddleocr":
+                continue
+            entries = dict(line.split("\t", 1) for line in archive.read("det/train.txt").decode().splitlines())
+            if preset == "fold":
+                assert json.loads(entries[entry["image"]])[0]["transcription"] == "###"
+                assert f"recognition/train/{stem}_0001.png" not in archive.namelist()
+            if preset == "mosaic":
+                assert any(record["transcription"] == "###" for record in json.loads(entries[entry["image"]]))
+            if preset in ("horizontal", "rotation"):
+                ops = entry["augmentation"]["operations"]
+                expected_image = ImageEnhance.Brightness(image).enhance(ops["brightness"])
+                expected_image = ImageEnhance.Contrast(expected_image).enhance(ops["contrast"])
+                expected_image = ImageEnhance.Color(expected_image).enhance(ops["color"])
+                expected = recognition_crop(expected_image, [[1, 1], [79, 1], [79, 59], [1, 59]])
+                with Image.open(io.BytesIO(archive.read(f"recognition/train/{stem}_0001.png"))) as actual:
+                    assert actual.size == expected.size and actual.tobytes() == expected.tobytes()
 
 
 @pytest.mark.parametrize("preset", ["ocr_gentle", "ocr_lighting", "ocr_quality"])
@@ -563,7 +615,8 @@ def test_ocr_augmentation_cache_and_incremental_updates_preserve_pairing(tmp_pat
                 for path in (root / directory).rglob("*") if path.is_file()}
     try:
         options = {"format": "paddleocr", "destination": str(tmp_path), "workers": 2,
-                   "split": {"train": 100, "val": 0, "test": 0}, "augmentation": {"preset": "all"}}
+                   "split": {"train": 100, "val": 0, "test": 0},
+                   "augmentation": {"preset": "all", "presets": ["ocr_gentle", "ocr_lighting", "ocr_quality"]}}
         cold = run(options)
         root = Path(cold["result"]["directory"])
         original_files = artifacts(root)
@@ -573,9 +626,10 @@ def test_ocr_augmentation_cache_and_incremental_updates_preserve_pairing(tmp_pat
             warm = run(options)
         assert warm["cache_hits"] == 3 and warm["cache_errors"] == 0
         assert artifacts(Path(warm["result"]["directory"])) == original_files
-        options.update(destination=str(root), incremental=True)
+        options.update(destination=str(root), incremental=True, augmentation={"preset": "all"})
         assert run(options)["result"]["incremental"]["skipped"] == 1
         assert artifacts(root) == original_files
+        options["augmentation"]["presets"] = ["ocr_gentle", "ocr_lighting", "ocr_quality"]
         Image.new("RGB", (80, 60), "white").save(project.root / "new.png")
         store.rescan(project.id)
         project = store.project(project.id)
@@ -586,6 +640,7 @@ def test_ocr_augmentation_cache_and_incremental_updates_preserve_pairing(tmp_pat
         assert addition["incremental"]["skipped"] == 1
         reviewed(store, project, item, [ocr_shape("UPDATED", value_decimal=None)])
         assert run(options)["result"]["incremental"]["updated"] == 1
+        options["update_augmentation"] = True
         options["augmentation"]["copies"] = 2
         changed = run(options)["result"]
         assert changed["images"] == 14 and changed["incremental"]["augmentation_changed"]
@@ -678,7 +733,7 @@ def test_ocr_rejects_yolo_formats_missing_images_augmentation_and_training(tmp_p
     jobs = Jobs(store, inference)
     with pytest.raises(Problem, match="OCR"):
         inference.predict(project.id, item, {})
-    with pytest.raises(Problem, match="OCR"):
+    with pytest.raises(Problem, match="没有可预标注的未审核图片"):
         jobs.start(project.id, {})
     with pytest.raises(Problem, match="OCR"):
         training_selection(store, project.id, {})
@@ -784,6 +839,34 @@ def test_semantic_mask_has_class_ids_ordered_paint_and_eraser(tmp_path):
         reviewed(store, project, item, erased)
     assert reviewed(store, project, item, erased, confirmed_empty=True)["document"]["labelpilot"]["negative_sample_confirmed"]
     assert preview_export(store, project.id, {"format": "mask"})["confirmed_empty"] == 1
+
+
+def test_semantic_mask_edit_keeps_object_and_bakes_legacy_erase(tmp_path):
+    store, project, item = project_with_image(tmp_path, "semantic", ["road", "curb"])
+    current = store.detail(project.id, item)
+    mask = Image.new("L", (80, 60))
+    mask.paste(255, (10, 10, 30, 30))
+    source = {**mask_shape(mask), "label": "road", "prediction_origin": "sam3_prediction", "id": "original"}
+    legacy = {"label": "road", "shape_type": "brush", "points": [[19, 19]], "radius": 3, "erase": True}
+    other = polygon("curb", 22, 22, 16, 16)
+    payload = {**current, "shapes": [source, other, legacy], "selected": 0,
+               "stroke": {**legacy, "points": [[34, 14]], "erase": False}}
+    edited = edit_semantic_mask(store, project.id, item, payload)
+    assert edited["selected"] == 0 and len(edited["shapes"]) == 2
+    first, unchanged = edited["shapes"]
+    assert first["id"] == "original" and first["prediction_origin"] == "sam3_prediction" and unchanged == other
+    painted = semantic_mask(edited["shapes"], project.names, 80, 60)
+    assert [painted.getpixel(point) for point in [(19, 19), (34, 14), (24, 24)]] == [0, 1, 2]
+    payload.update(shapes=edited["shapes"], stroke={**legacy, "points": [[24, 24]]})
+    targeted = edit_semantic_mask(store, project.id, item, payload)
+    assert targeted["shapes"][1] == other
+    payload["selected"] = None
+    global_erase = edit_semantic_mask(store, project.id, item, payload)
+    assert len(global_erase["shapes"]) == 2 and not any(shape.get("erase") for shape in global_erase["shapes"])
+    assert semantic_mask(global_erase["shapes"], project.names, 80, 60).getpixel((24, 24)) == 0
+    assert store.detail(project.id, item) == current and store.history(project.id, item) == []
+    with pytest.raises(Problem, match="版本已变化"):
+        edit_semantic_mask(store, project.id, item, {**payload, "version": current["version"] + 1})
 
 
 def test_hand_visibility_and_schema_survive_yolo_and_coco(tmp_path):

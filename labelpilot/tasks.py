@@ -7,13 +7,15 @@ from PIL import Image, ImageDraw
 
 
 SHAPE_TYPES = {
+    "multitask": (),
     "ocr": ("rectangle", "polygon"),
     "detect": ("rectangle", "polygon"),
-    "segment": ("rectangle", "polygon"),
-    "semantic": ("polygon", "brush", "mask"),
+    "segment": ("rectangle", "polygon", "mask"),
+    "semantic": ("rectangle", "polygon", "brush", "mask"),
     "hand_pose": ("hand",),
 }
 EXPORT_FORMATS = {
+    "multitask": ("multitask",),
     "ocr": ("paddleocr", "labelme"),
     "detect": ("yolo", "labelme", "coco"),
     "segment": ("yolo", "labelme", "coco"),
@@ -127,7 +129,7 @@ def simple_polygon(points):
     return True
 
 
-def validate_hand(shape, bounds):
+def validate_hand(shape, bounds, *, allow_empty=False):
     keypoints = shape.get("keypoints")
     if not isinstance(keypoints, list) or len(keypoints) != HAND_COUNT:
         raise ValueError("手部姿态需要 21 个固定顺序的关键点")
@@ -142,7 +144,7 @@ def validate_hand(shape, bounds):
             raise ValueError("手部关键点需要有限的坐标")
         if (visible and not (left <= x <= right and top <= y <= bottom)) or (not visible and (x or y)):
             raise ValueError("已标关键点必须位于手框内，未标关键点的坐标必须为零")
-    if not any(point[2] for point in keypoints):
+    if not allow_empty and not any(point[2] for point in keypoints):
         raise ValueError("每只手至少需要标一个关键点")
 
 
@@ -184,21 +186,26 @@ def semantic_mask(shapes, names, width, height):
     if width * height > MAX_MASK_PIXELS:
         raise ValueError("语义掩膜最多支持 3200 万像素")
     mask = Image.new("L", (int(width), int(height)))
-    draw = ImageDraw.Draw(mask)
     indices = {label: index for index, label in enumerate(names, 1)}
     for shape in shapes:
+        if shape["shape_type"] == "rectangle":
+            continue
         value = 0 if shape.get("erase") else indices[shape["label"]]
-        points = [tuple(point) for point in shape["points"]]
-        kind = shape["shape_type"]
-        if kind == "polygon":
-            draw.polygon(points, fill=value)
-        elif kind == "brush":
-            radius = shape["radius"]
-            if len(points) > 1:
-                draw.line(points, fill=value, width=2 * radius + 1, joint="curve")
-            for x, y in points:
-                draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=value)
-        else:
-            foreground = read_mask(shape)
-            mask.paste(value, (*points[0], *points[1]), foreground)
+        paint_semantic_region(mask, shape, value)
     return mask
+
+
+def paint_semantic_region(image, shape, value):
+    points = [tuple(point) for point in shape["points"]]
+    if shape["shape_type"] == "mask":
+        image.paste(value, (*points[0], *points[1]), read_mask(shape))
+        return
+    draw = ImageDraw.Draw(image)
+    if shape["shape_type"] == "polygon":
+        draw.polygon(points, fill=value)
+        return
+    radius = shape["radius"]
+    if len(points) > 1:
+        draw.line(points, fill=value, width=2 * radius + 1, joint="curve")
+    for x, y in points:
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=value)

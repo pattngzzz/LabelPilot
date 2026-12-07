@@ -39,6 +39,7 @@ function harness(task="ocr", shape={label:"text", shape_type:"rectangle", points
     openLabelPicker:(points, anchor, kind) => { environment.picker = {points,anchor,kind}; },
     setTool:tool => { state.tool = tool; },
     efficiency:{keydown:() => false},
+    sam3Ui:{renderPromptBar:() => {}},
   };
   vm.createContext(sandbox);
   vm.runInContext(section(app, "function snapshot()", "function classInfo("), sandbox);

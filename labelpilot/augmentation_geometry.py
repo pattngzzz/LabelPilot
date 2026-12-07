@@ -4,7 +4,9 @@ import json
 import math
 import random
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
+
+from .tasks import mask_shape, paint_semantic_region, read_mask, semantic_mask
 
 
 GEOMETRIC_PRESETS = {
@@ -16,6 +18,7 @@ GEOMETRIC_PRESETS = {
              "description": "在随机角落模拟不透明三角折页和折痕；按可见区域重算框、裁剪轮廓，完全遮挡对象记录后移除。不能可靠裁剪的复杂轮廓会中止导出。原图与人工标注不变。"},
 }
 SHAPE_ADAPTERS = {}
+ROTATE_IMAGE = {90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_270}
 
 
 class AugmentationSources:
@@ -52,6 +55,106 @@ def transform_point(point, matrix):
     horizontal, vertical = point
     return [matrix[0] * horizontal + matrix[1] * vertical + matrix[2],
             matrix[3] * horizontal + matrix[4] * vertical + matrix[5]]
+
+
+def orthogonal_geometry(width, height, horizontal, angle):
+    if horizontal:
+        return (-1, 0, width, 0, 1, 0), (width, height), Image.Transpose.FLIP_LEFT_RIGHT
+    matrix = {0: (1, 0, 0, 0, 1, 0), 90: (0, 1, 0, -1, 0, width),
+              180: (-1, 0, width, 0, -1, height), 270: (0, -1, height, 1, 0, 0)}[angle]
+    size = (height, width) if angle in (90, 270) else (width, height)
+    return matrix, size, ROTATE_IMAGE.get(angle)
+
+
+def task_documents(document, task_type):
+    if "tasks" in document:
+        return {task: layer["document"] for task, layer in document["tasks"].items()}
+    return {task_type: document}
+
+
+def transform_hand(shape, matrix):
+    result = transform_rectangle(shape, matrix)
+    result["keypoints"] = [[*transform_point((x, y), matrix), visibility] if visibility else [0, 0, 0]
+                           for x, y, visibility in shape["keypoints"]]
+    return result
+
+
+def occlude_hand(shape, boundary):
+    if not clipped_polygon(rectangle_polygon(shape), boundary):
+        return None
+    result = copy.deepcopy(shape)
+    result["keypoints"] = [[x, y, 1 if visibility and boundary[0] * x + boundary[1] * y + boundary[2] <= 0
+                            else visibility] for x, y, visibility in shape["keypoints"]]
+    return result
+
+
+def shape_pixels(shape, width, height):
+    if shape["shape_type"] == "mask":
+        return read_mask(shape), (*shape["points"][0], *shape["points"][1])
+    radius = shape.get("radius", 0)
+    xs, ys = zip(*shape["points"])
+    left, top = max(0, math.floor(min(xs) - radius)), max(0, math.floor(min(ys) - radius))
+    right, bottom = min(width, math.ceil(max(xs) + radius) + 1), min(height, math.ceil(max(ys) + radius) + 1)
+    if right <= left or bottom <= top:
+        return None, None
+    pixels = Image.new("L", (right - left, bottom - top))
+    paint_semantic_region(pixels, {**shape, "points": [[x - left, y - top] for x, y in shape["points"]]}, 255)
+    return pixels, (left, top, right, bottom)
+
+
+def raster_shape(shape, source_size, matrix, transpose=None, visible=None):
+    pixels, bounds = shape_pixels(shape, *source_size)
+    if pixels is None:
+        return None
+    left, top, right, bottom = bounds
+    x, y = transform_point((left, top), matrix)
+    end_x, end_y = transform_point((right, bottom), matrix)
+    if transpose is not None:
+        pixels = pixels.transpose(transpose)
+        offset_x, offset_y = round(min(x, end_x)), round(min(y, end_y))
+    elif matrix[0] != 1 or matrix[4] != 1:
+        # Rasterize from the uncropped tile so nearest-neighbour sampling also matches at half-pixel ties.
+        size = round(source_size[0] * matrix[0]), round(source_size[1] * matrix[4])
+        with Image.new("L", source_size) as tile:
+            tile.paste(pixels, (left, top))
+            pixels = tile.resize(size, Image.Resampling.NEAREST)
+        offset_x, offset_y = matrix[2], matrix[5]
+    else:
+        offset_x, offset_y = round(x), round(y)
+    if visible is not None:
+        region = (offset_x, offset_y, offset_x + pixels.width, offset_y + pixels.height)
+        pixels.paste(0, mask=visible.crop(region))
+    encoded = mask_shape(pixels)
+    if encoded is None:
+        return None
+    encoded["points"] = [[px + offset_x, py + offset_y] for px, py in encoded["points"]]
+    return {**{key: value for key, value in shape.items() if key != "radius"}, **encoded}
+
+
+def orthogonal_document(document, horizontal, angle, task_type):
+    result = copy.deepcopy(document)
+    width, height = document["imageWidth"], document["imageHeight"]
+    matrix, size, transpose = orthogonal_geometry(width, height, horizontal, angle)
+    if transpose is None:
+        return result
+    result["imageWidth"], result["imageHeight"] = size
+    for task, layer in task_documents(result, task_type).items():
+        layer["imageWidth"], layer["imageHeight"] = size
+        transformed = []
+        for shape in layer["shapes"]:
+            if shape["shape_type"] in ("mask", "brush") or task == "semantic" and shape["shape_type"] == "polygon":
+                mapped = raster_shape(shape, (width, height), matrix, transpose)
+            elif shape["shape_type"] == "hand":
+                mapped = transform_hand(shape, matrix)
+            else:
+                # Keep vertex order for existing rectangle/polygon exports and cache entries.
+                mapped = {**shape, "points": [transform_point(point, matrix) for point in shape["points"]]}
+                if task == "ocr" and "rotation" in shape:
+                    mapped["rotation"] = (-shape["rotation"] if horizontal else shape["rotation"] - angle) % 360
+            if mapped is not None:
+                transformed.append(mapped)
+        layer["shapes"] = transformed
+    return result
 
 
 def rectangle_polygon(shape):
@@ -128,6 +231,7 @@ def occlude_polygon(shape, boundary):
 
 register_shape_adapter("rectangle", transform_rectangle, occlude_rectangle)
 register_shape_adapter("polygon", transform_polygon, occlude_polygon)
+register_shape_adapter("hand", transform_hand, occlude_hand)
 
 
 def geometry_plan(sources, source_id, source_sha256, settings, variant):
@@ -180,34 +284,144 @@ def geometry_plan(sources, source_id, source_sha256, settings, variant):
     return {"size": [width, height], "placements": placements, "occlusion": None}
 
 
-def geometry_document(sources, plan):
+def fold_area(plan):
+    if not plan["occlusion"]:
+        return None
+    mask = Image.new("L", tuple(plan["size"]))
+    draw_fold(mask, plan["occlusion"], 255, 255)
+    return mask
+
+
+def draw_fold(image, occlusion, fill, crease):
+    draw = ImageDraw.Draw(image)
+    corners = [tuple(point) for point in occlusion["triangle"]]
+    draw.polygon(corners, fill=fill)
+    draw.line(corners[1:], fill=crease, width=occlusion["crease"])
+
+
+def map_ocr_shape(shape, matrix, source_size, occluded):
+    from .ocr import ignore_transcription, recognition_dimensions, text_points
+    from .tasks import simple_polygon
+
+    points = text_points(shape)
+    width, height = source_size
+    truncated = False
+    for edge in ((1, 0, 0), (0, 1, 0), (-1, 0, width), (0, -1, height)):
+        if any(edge[0] * x + edge[1] * y + edge[2] < 0 for x, y in points):
+            points = clipped_polygon(points, edge)
+            truncated = True
+        if not points:
+            return None
+    result = (transform_polygon({**shape, "points": points}, matrix) if truncated else
+              SHAPE_ADAPTERS[shape["shape_type"]][0](shape, matrix))
+    if truncated:
+        result["shape_type"] = "polygon"
+        result.pop("rotation", None)
+    points = text_points(result)
+    if not simple_polygon(points):
+        return None
+    if occluded:
+        # A single ignore region can cover cut text even when its visible pixels are disconnected.
+        pixels, bounds = shape_pixels({"shape_type": "polygon", "points": points}, width, height)
+        if pixels is None:
+            return None
+        area = occluded.crop(bounds)
+        if ImageChops.subtract(pixels, area).getbbox() is None:
+            return None
+        truncated |= ImageChops.multiply(pixels, area).getbbox() is not None
+    if truncated or (result.get("readability", "readable") == "readable" and min(recognition_dimensions(points)) < 2):
+        ignore_transcription(result)
+    return result
+
+
+def geometry_document(sources, plan, task_type=None, mask_instances=False):
     by_id = sources.by_id if isinstance(sources, AugmentationSources) else {source["id"]: source for source in sources}
     result = copy.deepcopy(by_id[plan["placements"][0]["id"]]["document"])
+    needs_pixels = any(shape["shape_type"] in ("hand", "mask", "brush") for shape in result["shapes"])
     result["imageWidth"], result["imageHeight"] = plan["size"]
-    shapes, hidden, groups = [], [], {}
+    layers = task_documents(result, task_type)
+    for layer in layers.values():
+        layer["imageWidth"], layer["imageHeight"] = plan["size"]
+        layer["shapes"] = []
+    hidden, groups = [], {}
+    occlusion = plan["occlusion"]
+    boundary = occlusion["boundary"] if occlusion else None
+    needs_pixels = needs_pixels or "ocr" in layers or "semantic" in layers or "hand_pose" in layers or mask_instances
+    occluded = fold_area(plan) if needs_pixels else None
+    composite = len(plan["placements"]) > 1
+    if "semantic" in layers:
+        plan["semantic_backgrounds"] = []
     for tile, placement in enumerate(plan["placements"]):
         source = by_id[placement["id"]]
-        width, height = source["document"]["imageWidth"], source["document"]["imageHeight"]
-        for index, shape in enumerate(source["document"]["shapes"]):
-            adapter = SHAPE_ADAPTERS.get(shape.get("shape_type"))
-            if adapter is None:
-                raise ValueError(f"增强尚未注册 {shape.get('shape_type')} 的坐标和遮挡适配器，不能直接套用")
-            if any(not math.isfinite(value) or not 0 <= value <= limit
-                   for point in shape["points"] for value, limit in zip(point, (width, height))):
-                raise ValueError("合成 / 折角增强要求标注位于原图内；不会自动裁切越界人工标注")
-            mapped = adapter[0](shape, placement["matrix"])
-            if plan["occlusion"]:
-                mapped = adapter[1](mapped, plan["occlusion"]["boundary"])
-            if mapped is None:
-                hidden.append({"source_id": source["id"], "shape_index": index, "reason": "fully_occluded"})
-                continue
-            if len(plan["placements"]) > 1 and mapped.get("group_id") is not None:
-                identity = (tile, json.dumps(mapped["group_id"], ensure_ascii=False, sort_keys=True))
-                groups.setdefault(identity, len(groups) + 1)
-                mapped["group_id"] = groups[identity]
-            shapes.append(mapped)
-    result["shapes"] = shapes
+        size = source["document"]["imageWidth"], source["document"]["imageHeight"]
+        matrix = placement["matrix"]
+        for task, layer in task_documents(source["document"], task_type).items():
+            if task == "semantic" and layer["shapes"]:
+                plan["semantic_backgrounds"].append(tile)
+            for index, shape in enumerate(layer["shapes"]):
+                kind = shape["shape_type"]
+                if task == "ocr":
+                    mapped = map_ocr_shape(shape, matrix, size, occluded)
+                elif kind in ("mask", "brush") or task == "semantic" and kind == "polygon":
+                    mapped = raster_shape(shape, size, matrix, visible=occluded)
+                else:
+                    adapter = SHAPE_ADAPTERS.get(kind)
+                    if adapter is None:
+                        raise ValueError(f"增强尚未注册 {kind} 的坐标和遮挡适配器，不能直接套用")
+                    if any(not math.isfinite(value) or not 0 <= value <= limit
+                           for point in shape["points"] for value, limit in zip(point, size)):
+                        raise ValueError("合成 / 折角增强要求标注位于原图内；请调整越界标注")
+                    mapped = adapter[0](shape, matrix)
+                    if boundary:
+                        try:
+                            mapped = adapter[1](mapped, boundary)
+                        except ValueError:
+                            if not (kind == "polygon" and task == "segment" and mask_instances):
+                                raise
+                            mapped = raster_shape(shape, size, matrix, visible=occluded)
+                        if mapped is not None and kind == "hand":
+                            width, height = size
+                            for point in mapped["keypoints"]:
+                                x, y, visibility = point
+                                if visibility and occluded.getpixel((min(width - 1, int(x)), min(height - 1, int(y)))):
+                                    point[2] = 1
+                if mapped is None:
+                    missing = {"source_id": source["id"], "shape_index": index,
+                               "reason": "fully_occluded" if occlusion else "outside_or_empty_after_resize"}
+                    if "tasks" in result:
+                        missing["task"] = task
+                    hidden.append(missing)
+                    continue
+                if composite:
+                    if mapped.get("group_id") is not None:
+                        identity = (tile, json.dumps(mapped["group_id"], ensure_ascii=False, sort_keys=True))
+                        groups.setdefault(identity, len(groups) + 1)
+                        mapped["group_id"] = groups[identity]
+                    if "tasks" in result or task == "ocr":
+                        for key in ("id", "parent_id"):
+                            if mapped.get(key):
+                                mapped[key] = f"{tile + 1}:{mapped[key]}"
+                layers[task]["shapes"].append(mapped)
     return result, hidden
+
+
+def augmented_semantic_mask(document, names, ignore_unlabelled):
+    width, height = document["imageWidth"], document["imageHeight"]
+    shapes = document["shapes"]
+    mask = semantic_mask(shapes, names, width, height)
+    operations = document.get("labelpilot", {}).get("augmentation", {}).get("operations", {})
+    if "semantic_backgrounds" not in operations:
+        return mask.point(lambda value: value or 255) if ignore_unlabelled and shapes else mask
+    background = Image.new("L", mask.size, 255)
+    unknown_tiles = operations["semantic_backgrounds"] if ignore_unlabelled else ()
+    for tile, placement in enumerate(operations["placements"]):
+        if tile not in unknown_tiles:
+            left, top, tile_width, tile_height = placement["box"]
+            background.paste(0, (left, top, left + tile_width, top + tile_height))
+    background.paste(mask, mask=mask.point(lambda value: 255 if value else 0))
+    if operations["occlusion"]:
+        background.paste(255, mask=fold_area(operations))
+    return background
 
 
 def render_geometry(sources, plan, loader):
@@ -227,8 +441,6 @@ def render_geometry(sources, plan, loader):
             original.close()
     if plan["occlusion"]:
         occlusion = plan["occlusion"]
-        draw = ImageDraw.Draw(image)
         shade = occlusion["shade"]
-        draw.polygon([tuple(point) for point in occlusion["triangle"]], fill=(shade, shade, shade - 8))
-        draw.line([tuple(point) for point in occlusion["triangle"][1:]], fill=(105, 105, 100), width=occlusion["crease"])
+        draw_fold(image, occlusion, (shade, shade, shade - 8), (105, 105, 100))
     return image

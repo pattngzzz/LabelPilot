@@ -154,7 +154,7 @@ def test_contours_choose_one_matching_candidate_per_source_box(scene):
 
 def test_batch_contours_persist_separate_reviewable_suggestions(scene):
     store, project, item_id = scene
-    save_shapes(scene, [rectangle()], "reviewed")
+    save_shapes(scene, [rectangle()])
     before = store.detail(project.id, item_id)
     jobs = Jobs(store, Inference(store))
     assistant = FakeSam3()
@@ -168,6 +168,10 @@ def test_batch_contours_persist_separate_reviewable_suggestions(scene):
         service.start(project.id, {"limit": 10})
     rerun = wait_job(jobs, service.start(project.id, {"limit": 10, "regenerate": True}))
     assert rerun["status"] == "completed" and rerun["candidates"] == 1
+    save_shapes(scene, [rectangle()], "reviewed")
+    with pytest.raises(Problem, match="没有待生成轮廓"):
+        service.start(project.id, {"limit": 10, "regenerate": True})
+    assert len(assistant.calls) == 2
 
 
 def test_cancelling_contour_batch_does_not_save_inflight_results(scene):
@@ -188,6 +192,8 @@ def test_cancelling_contour_batch_does_not_save_inflight_results(scene):
     service = AssistanceJobs(store, jobs, assistant)
     job = service.start(project.id, {})
     assert entered.wait(3)
+    current = jobs.lookup(project.id, job["id"])
+    assert current["current_photo"] == "frame" and current["current_boxes"] == 1
     jobs.cancel(job["id"])
     finish.set()
     completed = wait_job(jobs, job)

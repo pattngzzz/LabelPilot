@@ -13,10 +13,12 @@ from pathlib import Path
 from PIL import Image
 
 from .ocr import validate_ocr_shape
+from .multitask import document_shapes, enabled_tasks, initialize_document, prepare_task_save, validate_document
 from .tasks import BACKGROUND, HAND_KEYPOINTS, HAND_SKELETON, MAX_MASK_PIXELS, SHAPE_TYPES, is_rotated_box, polygon_area, read_mask, rectangle_corners, semantic_mask, validate_hand
 
 
 STATUSES = ("unstarted", "imported", "predicted", "draft", "reviewed", "skipped", "error")
+PREANNOTATABLE = ("unstarted", "imported", "predicted", "draft", "skipped")
 PENDING_REVIEW = ("imported", "predicted", "draft")
 AUDITABLE = ("imported", "draft", "reviewed")
 REVIEW_FILTERS = {"review": None, "review_empty": "empty", "review_difficult": "difficult", "review_low": "low_confidence"}
@@ -30,6 +32,19 @@ class Problem(Exception):
     def __init__(self, message, status=400):
         self.message = message
         self.status = status
+
+
+def validate_prediction_update(status, previous, incoming, task_type, *, replace=False):
+    if status not in PREANNOTATABLE:
+        raise Problem("当前图片或任务层已审核，或标注不可读取", 409)
+    existing = previous["shapes"]
+    if existing and not replace:
+        shapes = incoming.get("shapes") if isinstance(incoming, dict) else None
+        if not isinstance(shapes, list):
+            raise Problem("批量预标注必须保留已有标注", 409)
+        retained = shapes[-len(existing):] if task_type == "semantic" else shapes[:len(existing)]
+        if retained != existing:
+            raise Problem("批量预标注不能覆盖已有标注", 409)
 
 
 def now():
@@ -46,7 +61,7 @@ def read_annotation_snapshot(path):
 
 
 def review_info(document):
-    shapes = document["shapes"]
+    shapes = document_shapes(document)
     objects = [shape for shape in shapes if isinstance(shape, dict)]
     scores = [shape.get("score") for shape in objects]
     confidence = min((score for score in scores if type(score) in (int, float) and 0 <= score < REVIEW_CONFIDENCE), default=None)
@@ -131,6 +146,8 @@ class Project:
         self.task_type = config.get("task_type", "detect")
         if not isinstance(self.task_type, str) or self.task_type not in SHAPE_TYPES:
             raise Problem("请选择有效的项目任务类型", 422)
+        if self.task_type == "multitask":
+            enabled_tasks(config)
         self.names = load_classes(config)
         self.label_aliases = copy.deepcopy(config.get("label_aliases", {}))
         if not isinstance(self.label_aliases, dict) or any(
@@ -145,7 +162,7 @@ class Project:
                 (alias in self.label_aliases and self.label_aliases[alias] != target)
                 for alias, target in self.model_label_aliases.items()):
             raise Problem("模型标签别名必须直接映射到现有类别，且不能与标注别名冲突", 422)
-        if self.task_type == "semantic" and (BACKGROUND in self.names or len(self.names) > 254):
+        if self.task_type in ("semantic", "multitask") and (BACKGROUND in self.names or len(self.names) > 254):
             raise Problem("语义分割最多支持 254 个前景类别，background 为保留类别", 422)
         self.intake = intake or {}
         self.items = []
@@ -224,14 +241,18 @@ class Project:
             if source:
                 try:
                     document = read_json(source)
+                    if self.task_type == "multitask" and isinstance(document, dict):
+                        document = initialize_document(self, document, imported=True)
                     if not isinstance(document, dict) or not isinstance(document.get("shapes"), list):
                         raise ValueError("缺少 shapes 数组")
                     is_prediction = bool(document.get("preannotation")) or photo_id not in native
                     item.update(source=str(source), status="predicted" if is_prediction else "imported",
-                                count=len(document["shapes"]), source_kind="model" if is_prediction else "human",
+                                count=len(document_shapes(document)), source_kind="model" if is_prediction else "human",
                                 review=review_info(document))
-                except (ValueError, OSError, TypeError) as exc:
-                    item.update(status="error", error=f"标注读取失败：{exc}")
+                    if self.task_type == "multitask":
+                        item["task_statuses"] = {task: layer["status"] for task, layer in document["tasks"].items()}
+                except (ValueError, OSError, TypeError, Problem) as exc:
+                    item.update(status="error", error=f"标注读取失败：{getattr(exc, 'message', str(exc))}")
         self.items.sort(key=lambda item: (item["batch"], item["photo_id"], item["relative"]))
         if not self.items:
             self.warnings.append("未找到图片；请确认图片目录或任务清单路径")
@@ -240,7 +261,7 @@ class Project:
     def normalize_labels(self, document):
         document = copy.deepcopy(document)
         if isinstance(document, dict) and isinstance(document.get("shapes"), list):
-            for shape in document["shapes"]:
+            for shape in document_shapes(document):
                 if isinstance(shape, dict) and isinstance(shape.get("label"), str):
                     shape["label"] = self.label_aliases.get(shape["label"], shape["label"])
         return document
@@ -263,6 +284,7 @@ class Project:
             "relative": relative, "width": task.get("width"), "height": task.get("height"),
             "image_sha256": task.get("sha256"), "batch": task.get("batch") or path.parent.name,
             "source_group": source_group(task.get("source_group")) or "unassigned",
+            "source_split": task.get("split") if task.get("split") in ("train", "val", "test") else None,
             "source_id": task.get("source_id", ""), "note": task.get("visual_note", ""),
             "frame_index": frame_index if type(frame_index) is int and frame_index >= 0 else None,
             "status": "unstarted", "count": 0, "source": None, "source_kind": None,
@@ -283,9 +305,12 @@ class Project:
                 "has_source_groups": any(item["source_group"] != "unassigned" for item in self.items),
                 "reuse_annotations": self.config.get("reuse_annotations", True),
                 "warnings": self.warnings}
-        if self.task_type == "hand_pose":
+        if self.task_type in ("hand_pose", "multitask"):
             result["keypoints"] = [{"name": name, "label": label} for name, label in HAND_KEYPOINTS]
             result["skeleton"] = HAND_SKELETON
+        if self.task_type == "multitask":
+            result["task_types"] = enabled_tasks(self.config)
+            result["task_models"] = copy.deepcopy(self.config.get("task_models", {}))
         return result
 
 
@@ -317,6 +342,11 @@ class Store:
                     project TEXT NOT NULL, item TEXT NOT NULL, version INTEGER NOT NULL,
                     snapshot TEXT NOT NULL, image_sha256 TEXT NOT NULL, result TEXT NOT NULL,
                     PRIMARY KEY (project, item)
+                );
+                CREATE TABLE IF NOT EXISTS task_contour_suggestions (
+                    project TEXT NOT NULL, item TEXT NOT NULL, task TEXT NOT NULL, version INTEGER NOT NULL,
+                    snapshot TEXT NOT NULL, image_sha256 TEXT NOT NULL, result TEXT NOT NULL,
+                    PRIMARY KEY (project, item, task)
                 );
                 CREATE TABLE IF NOT EXISTS annotation_audits (
                     project TEXT NOT NULL, item TEXT NOT NULL, version INTEGER NOT NULL,
@@ -414,6 +444,15 @@ class Store:
             config["classes"] = ["hand"]
         if config.get("task_type") == "ocr" and not (config.get("classes") or config.get("class_map_path")):
             config["classes"] = ["text"]
+        if config.get("task_type") == "multitask" and not config.get("class_map_path"):
+            classes = config.get("classes") or []
+            if not isinstance(classes, list):
+                raise Problem("请提供有序类别列表", 422)
+            tasks = enabled_tasks(config)
+            defaults = [name for task, name in (("ocr", "text"), ("hand_pose", "hand")) if task in tasks]
+            config["classes"] = [*classes, *(name for name in defaults if name not in classes)]
+        if config.get("task_type") == "multitask":
+            config["reuse_annotations"] = False
         if not isinstance(config.get("name"), str) or not config["name"].strip():
             raise Problem("请填写项目名称")
         root = Path(config.get("image_root", "")).resolve()
@@ -434,17 +473,36 @@ class Store:
             self.projects[project.id] = project
         return project.summary()
 
-    def update_model(self, project_id, path):
-        project = self.project(project_id)
-        path = Path(path).resolve()
-        if path.suffix.lower() != ".pt" or not path.is_file():
-            raise Problem("请选择可信的本地 Ultralytics .pt 检测模型")
+    def update_model(self, project_id, path, active_task=None):
         with self.lock:
+            project = self.project(project_id)
+            task = project.task_type
+            if task == "multitask":
+                from .multitask import task_project
+                task = task_project(project, active_task).task_type
+            if not isinstance(path, str) or "\0" in path:
+                raise Problem("请填写有效的权重路径", 422)
+            if path.strip():
+                candidate = Path(path.strip()).resolve()
+                suffixes = (".pt", ".task") if task == "hand_pose" else (".pt",)
+                if candidate.suffix.lower() not in suffixes or not candidate.is_file():
+                    if task == "hand_pose":
+                        raise Problem("请选择可信的本地 MediaPipe .task 或 YOLO .pt 模型", 422)
+                    raise Problem("请选择可信的本地 Ultralytics .pt 检测模型")
+                path = str(candidate)
+            elif task == "hand_pose":
+                path = ""
+            else:
+                raise Problem("请填写权重路径", 422)
             configs = copy.deepcopy(self.configs)
-            next(config for config in configs if config["id"] == project_id)["model_path"] = str(path)
+            target = next(config for config in configs if config["id"] == project_id)
+            if project.task_type == "multitask":
+                target.setdefault("task_models", {})[active_task] = path
+            else:
+                target["model_path"] = path
             atomic_json(self.registry_path, configs)
             self.configs = configs
-            project.config["model_path"] = str(path)
+            project.config = copy.deepcopy(target)
         return project.summary()
 
     def rescan(self, project_id):
@@ -506,7 +564,7 @@ class Store:
                 if name not in existing:
                     added.append(name)
                     existing.add(name)
-            if project.task_type == "semantic" and (BACKGROUND in added or len(existing) > 254):
+            if project.task_type in ("semantic", "multitask") and (BACKGROUND in added or len(existing) > 254):
                 raise Problem("语义分割最多支持 254 个前景类别，background 为保留类别", 422)
             if added:
                 configs = copy.deepcopy(self.configs)
@@ -535,20 +593,19 @@ class Store:
             def check_document(document, location):
                 if not isinstance(document, dict) or not isinstance(document.get("shapes"), list):
                     raise Problem(f"{location}无法校验，已阻止删除标签", 409)
-                for shape in document["shapes"]:
+                for shape in document_shapes(document):
                     if not isinstance(shape, dict) or not isinstance(shape.get("label"), str):
                         raise Problem(f"{location}含无效标注，已阻止删除标签", 409)
                     if project.label_aliases.get(shape["label"], shape["label"]) == name:
                         raise Problem(f"标签 {name} 仍被{location}引用，不能删除；只允许删除未使用标签，不会连带删除标注框", 409)
 
             with self.connect() as connection:
-                for table, location in (("annotations", "已保存标注"), ("revisions", "历史标注")):
-                    for row in connection.execute(f"SELECT document FROM {table} WHERE project=?", (project_id,)):
-                        try:
-                            document = json.loads(row["document"])
-                        except (ValueError, TypeError):
-                            raise Problem(f"{location}无法读取，已阻止删除标签", 409)
-                        check_document(document, location)
+                for row in connection.execute("SELECT document FROM annotations WHERE project=?", (project_id,)):
+                    try:
+                        document = json.loads(row["document"])
+                    except (ValueError, TypeError):
+                        raise Problem("已保存标注无法读取，已阻止删除标签", 409)
+                    check_document(document, "已保存标注")
             try:
                 sources = set()
                 for field in ("annotation_root", "preannotation_root"):
@@ -577,6 +634,7 @@ class Store:
             return project.summary()
 
     def overlay(self, project_id, include_documents=False, include_review=False):
+        multitask = self.project(project_id).task_type == "multitask"
         overlays = {}
         with self.connect() as connection:
             rows = connection.execute("""
@@ -585,13 +643,16 @@ class Store:
                             THEN json_array_length(document, '$.shapes') END AS object_count,
                        CASE WHEN ? OR (? AND status IN (?, ?, ?)) THEN document END AS document
                 FROM annotations WHERE project=?
-            """, (include_documents, include_review, *PENDING_REVIEW, project_id))
+            """, (include_documents or multitask, include_review, *PENDING_REVIEW, project_id))
             for row in rows:
                 if row["object_count"] is None:
                     raise Problem("已保存标注的 shapes 不是有效数组，已阻止读取队列", 409)
                 item = {"version": row["version"], "status": row["status"],
                         "count": row["object_count"], "updated": row["updated"]}
                 document = json.loads(row["document"]) if row["document"] is not None else None
+                if multitask:
+                    item["count"] = len(document_shapes(document))
+                    item["task_statuses"] = {task: layer["status"] for task, layer in document["tasks"].items()}
                 if include_documents:
                     item["document"] = self.project(project_id).normalize_labels(document)
                 if include_review and row["status"] in PENDING_REVIEW:
@@ -776,6 +837,8 @@ class Store:
         if (document.get("imageWidth"), document.get("imageHeight")) != (width, height):
             raise Problem("原生标注尺寸与原图不一致", 409)
         document = project.normalize_labels(document)
+        if project.task_type == "multitask":
+            document = initialize_document(project, document, imported=not row and bool(item["source"]))
         if not row and item["source"] and project.task_type != "detect":
             self.validate(project, document, width, height, "draft", False)
         return {"item": {key: value for key, value in item.items() if key != "path"},
@@ -786,6 +849,8 @@ class Store:
     def validate(self, project, document, width, height, status, confirmed_empty):
         if not isinstance(document, dict):
             raise Problem("标注文档必须是对象", 422)
+        if project.task_type == "multitask":
+            return validate_document(self, project, document, width, height, status)
         shapes = document.get("shapes")
         if not isinstance(shapes, list) or len(shapes) > 10000:
             raise Problem("shapes 必须是数组且不超过 10000 个对象", 422)
@@ -800,6 +865,8 @@ class Store:
             kind = shape.get("shape_type")
             if task == "segment" and kind == "rectangle" and status == "reviewed":
                 raise Problem("实例分割审核不支持此标注形状：请先将矩形框补成轮廓，或保存为草稿", 422)
+            if task == "semantic" and kind == "rectangle" and status == "reviewed":
+                raise Problem("请先采用 SAM3 掩膜或删除语义提示框，再审核语义分割", 422)
             points = shape.get("points")
             if kind not in SHAPE_TYPES[task] or not isinstance(points, list):
                 raise Problem("当前项目任务不支持此标注形状", 422)
@@ -835,7 +902,7 @@ class Store:
                 if kind == "mask":
                     read_mask(shape)
                 elif kind == "hand":
-                    validate_hand(shape, (left, top, right, bottom))
+                    validate_hand(shape, (left, top, right, bottom), allow_empty=status != "reviewed")
                 if task == "ocr":
                     validate_ocr_shape(shape, reviewed=status == "reviewed")
             except ValueError as exc:
@@ -847,10 +914,11 @@ class Store:
             raise Problem("空标注不能自动作为负样本；请明确确认此图没有目标", 422)
         return empty
 
-    def save(self, project_id, item_id, payload, predicted=False):
-        return self.save_many(project_id, [(item_id, payload)], predicted=predicted)[0]
+    def save(self, project_id, item_id, payload, predicted=False, *, replace_prediction=False):
+        return self.save_many(project_id, [(item_id, payload)], predicted=predicted,
+                              replace_prediction=replace_prediction)[0]
 
-    def prepare_save(self, project_id, item_id, payload, predicted):
+    def prepare_save(self, project_id, item_id, payload, predicted, *, replace_prediction=False):
         project = self.project(project_id)
         if payload.get("status") not in (("predicted",) if predicted else ("draft", "reviewed", "skipped")):
             raise Problem("无效的审核状态", 422)
@@ -861,9 +929,12 @@ class Store:
             raise Problem("原图指纹不一致", 409)
         if current["version"] == 0 and payload.get("source_fingerprint") != current["source_fingerprint"]:
             raise Problem("原生标注已被其他工具更新，请重新载入", 409)
-        if predicted and current["status"] != "unstarted":
-            raise Problem("批量预标注不能覆盖任何已有标注", 409)
+        if project.task_type == "multitask":
+            return prepare_task_save(self, project, current, payload, predicted, replace_prediction=replace_prediction)
         document = project.normalize_labels(payload.get("document", {}))
+        if predicted:
+            validate_prediction_update(current["status"], current["document"], document, project.task_type,
+                                       replace=replace_prediction)
         status = payload["status"]
         empty = self.validate(project, document, current["width"], current["height"], status, payload.get("confirmed_empty", False))
         version = current["version"] + 1
@@ -892,9 +963,10 @@ class Store:
         result = {"version": version, "status": status, "document": document, "updated": timestamp}
         return current, result
 
-    def save_many(self, project_id, entries, *, predicted=False):
+    def save_many(self, project_id, entries, *, predicted=False, replace_prediction=False):
         with self.lock:
-            prepared = [(item_id, *self.prepare_save(project_id, item_id, payload, predicted)) for item_id, payload in entries]
+            prepared = [(item_id, *self.prepare_save(project_id, item_id, payload, predicted,
+                         replace_prediction=replace_prediction)) for item_id, payload in entries]
             with self.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 for item_id, current, result in prepared:
@@ -920,12 +992,23 @@ class Store:
                                       (project_id, item_id)).fetchall()
         return [dict(row) for row in rows]
 
-    def restore(self, project_id, item_id, revision, expected_version):
+    def restore(self, project_id, item_id, revision, expected_version, active_task=None):
         with self.connect() as connection:
             row = connection.execute("SELECT document FROM revisions WHERE project=? AND item=? AND version=?",
                                      (project_id, item_id, revision)).fetchone()
         if not row:
             raise Problem("历史版本不存在", 404)
         current = self.detail(project_id, item_id)
+        document = json.loads(row["document"])
+        if self.project(project_id).task_type == "multitask":
+            if active_task not in enabled_tasks(self.project(project_id).config):
+                raise Problem("恢复历史时必须选择一个启用任务；其他任务不会被覆盖", 422)
+            document = initialize_document(self.project(project_id), document)["tasks"][active_task]["document"]
+        project = self.project(project_id)
+        missing = sorted({project.label_aliases.get(shape["label"], shape["label"])
+                          for shape in document_shapes(document)} - set(project.names))
+        if missing:
+            raise Problem("历史版本包含已删除标签：" + "、".join(missing) +
+                          "；请先添加这些标签后再恢复。历史记录与当前标注均未修改", 409)
         return self.save(project_id, item_id, {**current, "expected_version": expected_version,
-                                               "document": json.loads(row["document"]), "status": "draft"})
+                                               "document": document, "status": "draft", "active_task": active_task})

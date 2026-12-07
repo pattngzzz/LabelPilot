@@ -2199,6 +2199,7 @@ def test_history_restore_creates_new_draft(store):
 @pytest.mark.parametrize("name", ["human", "model"])
 def test_prediction_cannot_overwrite_imported_annotations(store, name):
     data = payload(store, name, "predicted")
+    data["document"]["shapes"] = []
     with pytest.raises(Problem, match="覆盖"):
         store.save("test", item(store, name)["id"], data, predicted=True)
 
@@ -2672,17 +2673,13 @@ def test_delete_unused_label_preserves_source_mapping_and_other_project(store, d
     assert digest(source) == fingerprint
 
 
-@pytest.mark.parametrize("location", ["annotations", "revisions", "native", "predictions"])
-def test_delete_label_rejects_current_historical_and_source_references(store, dataset, location):
+@pytest.mark.parametrize("location", ["annotations", "native", "predictions"])
+def test_delete_label_rejects_current_and_source_references(store, dataset, location):
     store.add_label("test", "referenced")
-    if location in ("annotations", "revisions"):
+    if location == "annotations":
         data = payload(store, "another")
         data["document"]["shapes"] = [{"label": "referenced", "shape_type": "rectangle", "points": [[1, 1], [20, 20]]}]
         store.save("test", item(store, "another")["id"], data)
-        if location == "revisions":
-            data = payload(store, "another")
-            data["document"]["shapes"] = []
-            store.save("test", item(store, "another")["id"], data)
     else:
         folder = dataset[2] if location == "native" else dataset[3]
         (folder / "another.json").write_text(json.dumps({"shapes": [{"label": "referenced"}]}), encoding="utf-8")
@@ -2692,6 +2689,36 @@ def test_delete_label_rejects_current_historical_and_source_references(store, da
     assert caught.value.status == 409
     assert store.registry_path.read_bytes() == registry
     assert store.project("test").names == ["object", "referenced"]
+
+
+def test_delete_history_only_label_preserves_records_and_can_restore_after_readding(store, dataset):
+    store.add_label("test", "historical")
+    data = payload(store, "another")
+    data["document"]["shapes"] = [{"label": "historical", "shape_type": "rectangle", "points": [[1, 1], [20, 20]]}]
+    item_id = item(store, "another")["id"]
+    historical = store.save("test", item_id, data)
+    data = payload(store, "another")
+    data["document"]["shapes"] = []
+    store.save("test", item_id, data)
+    with store.connect() as connection:
+        before = {table: [tuple(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY item, version")]
+                  for table in ("annotations", "revisions")}
+    source_hashes = {path: digest(path) for root in dataset[1:] for path in root.rglob("*") if path.is_file()}
+    summary = store.delete_label("test", "historical", ["object", "historical"])
+    assert [label["name"] for label in summary["classes"]] == ["object"]
+    reloaded = Store(store.home)
+    current = reloaded.detail("test", item_id)
+    with pytest.raises(Problem, match="请先添加") as caught:
+        reloaded.restore("test", item_id, historical["version"], current["version"])
+    assert caught.value.status == 409
+    with reloaded.connect() as connection:
+        after = {table: [tuple(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY item, version")]
+                 for table in ("annotations", "revisions")}
+    assert before == after
+    assert all(digest(path) == checksum for path, checksum in source_hashes.items())
+    reloaded.add_label("test", "historical")
+    restored = reloaded.restore("test", item_id, historical["version"], current["version"])
+    assert restored["status"] == "draft" and restored["document"]["shapes"] == historical["document"]["shapes"]
 
 
 def test_delete_label_rejects_legacy_alias_references(renamed_store):
@@ -3012,7 +3039,7 @@ def test_delete_label_removes_only_target_model_aliases(store):
 def test_asset_versions_change_with_frontend_content(dataset, tmp_path, monkeypatch):
     assets = tmp_path / "frontend"
     assets.mkdir()
-    for name in ("index.html", "efficiency.js", "resume.js", "automation.js", "task-tools.js", "ocr.js",
+    for name in ("index.html", "efficiency.js", "resume.js", "automation.js", "task-tools.js", "multitask.js", "ocr.js",
                  "sam3.js", "app.js", "projects.js", "style.css", "realityloop.png"):
         (assets / name).write_bytes((server.ASSETS / name).read_bytes())
     monkeypatch.setattr(server, "ASSETS", assets)
@@ -3024,7 +3051,7 @@ def test_asset_versions_change_with_frontend_content(dataset, tmp_path, monkeypa
         assert f'/static/style.css?v={version}' in page.text
         assert f'/static/efficiency.js?v={version}' in page.text
         assert version in client.get("/").text
-        for name in ("efficiency.js", "resume.js", "automation.js", "ocr.js", "app.js", "style.css"):
+        for name in ("efficiency.js", "resume.js", "automation.js", "multitask.js", "ocr.js", "app.js", "style.css"):
             for suffix in ("", f"?v={version}"):
                 response = client.get(f"/static/{name}{suffix}")
                 assert response.status_code == 200
@@ -3118,22 +3145,102 @@ def test_zero_area_polygon_rejected(store):
         store.save("test", item(store, "human")["id"], data)
 
 
-def test_batch_processes_only_unstarted_images(store):
+def test_batch_processes_unreviewed_images_and_preserves_annotations(store, dataset):
+    for name in ("skipped", "reviewed", "broken"):
+        Image.new("RGB", (240, 120), "#777777").save(dataset[1] / f"{name}.jpg")
+    (dataset[2] / "broken.json").write_text("{}", encoding="utf-8")
+    store.rescan("test")
+    store.save("test", item(store, "another")["id"], payload(store, "another"))
+    store.save("test", item(store, "skipped")["id"], payload(store, "skipped", "skipped"))
+    reviewed_id = item(store, "reviewed")["id"]
+    store.save("test", reviewed_id, {**payload(store, "reviewed", "reviewed"), "confirmed_empty": True})
+    before = {row["id"]: store.detail("test", row["id"]) for row in store.project("test").items
+              if row["status"] != "error"}
+    source_hashes = {path: digest(path) for folder in dataset[1:] for path in folder.iterdir() if path.is_file()}
+    visited = []
+    new_shape = {"label": "object", "shape_type": "rectangle", "points": [[140, 10], [180, 40]]}
+
     class FakeInference(Inference):
         def predict(self, project_id, item_id, options):
-            return {"shapes": [], "provenance": {"human_reviewed": False}}
+            visited.append(item_id)
+            duplicate = {"label": "object", "shape_type": "rectangle", "points": [[12, 10], [110, 70]]}
+            shapes = [duplicate, new_shape] if before[item_id]["document"]["shapes"] else [new_shape]
+            return {"shapes": shapes, "provenance": {"human_reviewed": False}}
+
     jobs = Jobs(store, FakeInference(store))
     job = jobs.start("test", {"limit": 10})
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        record = jobs.list("test")[0]
+        record = jobs.lookup("test", job["id"])
         if record["status"] not in ("running", "queued"):
             break
         time.sleep(.02)
-    assert record["status"] == "completed" and record["done"] == 2
-    assert store.listing("test")["counts"]["imported"] == 1
-    assert store.listing("test")["counts"]["reviewed"] == 0
-    assert job["total"] == 2
+    assert record["status"] == "completed" and record["done"] == job["total"] == 5
+    assert visited[0] == item(store, "empty")["id"]
+    assert set(visited) == before.keys() - {reviewed_id}
+    for identity in visited:
+        current = store.detail("test", identity)
+        assert current["status"] == "predicted"
+        assert not current["document"]["labelpilot"]["human_reviewed"]
+        assert current["document"]["shapes"] == before[identity]["document"]["shapes"] + [new_shape]
+    assert store.detail("test", reviewed_id) == before[reviewed_id]
+    assert all(digest(path) == fingerprint for path, fingerprint in source_hashes.items())
+
+    job = jobs.start("test", {"limit": 10, "query": "human"})
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and jobs.lookup("test", job["id"])["status"] in ("queued", "running"):
+        time.sleep(.02)
+    assert jobs.lookup("test", job["id"])["done"] == 1
+    assert store.detail("test", item(store, "human")["id"])["version"] == 1
+
+
+def test_batch_model_replacement_saves_history_and_keeps_reviewed_and_empty_predictions(store):
+    before = {name: store.detail("test", item(store, name)["id"]) for name in ("human", "model", "empty")}
+    reviewed = store.save("test", item(store, "empty")["id"], {
+        **payload(store, "empty", "reviewed"), "confirmed_empty": True,
+    })
+    new_shape = {"label": "object", "shape_type": "rectangle", "points": [[140, 10], [180, 40]]}
+    inference = Inference(store)
+    visited = []
+
+    def predict(project_id, item_id, options):
+        visited.append(item_id)
+        return {"shapes": [new_shape] if item_id == before["human"]["item"]["id"] else [], "provenance": {}}
+
+    inference.predict = predict
+    jobs = Jobs(store, inference)
+    job = jobs.start("test", {"limit": 10, "replace_existing": True})
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and jobs.lookup("test", job["id"])["status"] in ("queued", "running"):
+        time.sleep(.02)
+    assert jobs.lookup("test", job["id"])["status"] == "completed"
+    human, model, empty = (before[name]["item"]["id"] for name in ("human", "model", "empty"))
+    assert store.detail("test", human)["document"]["shapes"] == [new_shape]
+    assert [row["version"] for row in store.history("test", human)] == [1, 0]
+    assert store.detail("test", model) == before["model"]
+    assert empty not in visited and store.detail("test", empty)["version"] == reviewed["version"]
+
+
+@pytest.mark.parametrize("replace_existing", [False, True])
+def test_batch_skips_image_reviewed_during_inference(store, replace_existing):
+    identity = item(store, "empty")["id"]
+    def predict(project_id, item_id, options):
+        assert item_id == identity
+        store.save(project_id, identity, {**payload(store, "empty", "reviewed"), "confirmed_empty": True})
+        return {"shapes": [{"label": "object", "shape_type": "rectangle", "points": [[10, 10], [40, 40]]}],
+                "provenance": {"human_reviewed": False}}
+
+    inference = Inference(store)
+    inference.predict = predict
+    jobs = Jobs(store, inference)
+    job = jobs.start("test", {"query": "empty", "replace_existing": replace_existing})
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and jobs.lookup("test", job["id"])["status"] in ("queued", "running"):
+        time.sleep(.02)
+    result = jobs.lookup("test", job["id"])
+    assert result["status"] == "completed" and result["skipped"] == 1
+    current = store.detail("test", identity)
+    assert current["status"] == "reviewed" and current["document"]["shapes"] == []
 
 
 def test_model_browser_filters_and_searches_without_loading(dataset):

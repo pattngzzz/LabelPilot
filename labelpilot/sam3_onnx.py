@@ -1,8 +1,15 @@
+import hashlib
+import io
 import math
+from collections import OrderedDict
 from pathlib import Path
 
 
-MODEL_FILES = ("sam3_image_encoder.onnx", "sam3_language_encoder.onnx", "sam3_decoder.onnx")
+IMAGE_ENCODER = "sam3_image_encoder.onnx"
+LANGUAGE_ENCODER = "sam3_language_encoder.onnx"
+DECODER = "sam3_decoder.onnx"
+MODEL_FILES = (IMAGE_ENCODER, LANGUAGE_ENCODER, DECODER)
+MAX_DECODE_CACHE_BYTES = 128 * 1024 * 1024
 
 
 def graph_tensors(graph):
@@ -108,35 +115,92 @@ class Sam3OnnxRuntime:
             if device == "cuda" and "CUDAExecutionProvider" not in session.get_providers():
                 raise RuntimeError(f"{name} 未成功启用 CUDA，已拒绝 CPU 回退")
             self.sessions[name] = session
+        encoder = self.sessions[IMAGE_ENCODER]
+        decoder = self.sessions[DECODER]
+        decoder_inputs = {value.name for value in decoder.get_inputs()}
+        self.image_features = [value.name for value in encoder.get_outputs() if value.name in decoder_inputs]
+        self.encoded_image = None
+        self.language_cache = OrderedDict()
+        self.decode_cache = OrderedDict()
+        self.decode_cache_bytes = 0
 
     def encode_image(self, image_path):
-        import numpy as np
         from PIL import Image
 
-        with Image.open(image_path) as source:
+        data = Path(image_path).read_bytes()
+        key = hashlib.sha256(data).digest()
+        if self.encoded_image is not None and self.encoded_image[0] == key:
+            return self.encoded_image[1]
+        # Keep only the most recent image and its decoded results.
+        self.encoded_image = None
+        self.decode_cache.clear()
+        self.decode_cache_bytes = 0
+        with Image.open(io.BytesIO(data)) as source:
             if source.getexif().get(274, 1) != 1:
                 raise ValueError("原图包含 EXIF 旋转，已拒绝应用以避免坐标偏移")
             image = source.convert("RGB")
-        encoder = self.sessions["sam3_image_encoder.onnx"]
+        encoder = self.sessions[IMAGE_ENCODER]
         image_input = encoder.get_inputs()[0]
         pixels = prepare_image(image, image_input.shape, image_input.type)
-        image_outputs = dict(zip((value.name for value in encoder.get_outputs()),
-                                encoder.run(None, {image_input.name: pixels})))
-        return image_outputs, image.width, image.height
+        if self.device == "cuda":
+            binding = encoder.io_binding()
+            binding.bind_cpu_input(image_input.name, pixels)
+            for name in self.image_features:
+                binding.bind_output(name, "cuda")
+            encoder.run_with_iobinding(binding)
+            values = binding.get_outputs()
+        else:
+            values = encoder.run(self.image_features, {image_input.name: pixels})
+        encoded = dict(zip(self.image_features, values)), image.width, image.height
+        self.encoded_image = key, encoded
+        return encoded
+
+    def encode_prompt(self, prompt):
+        if prompt in self.language_cache:
+            self.language_cache.move_to_end(prompt)
+            return self.language_cache[prompt]
+        language = self.sessions[LANGUAGE_ENCODER]
+        names = ("text_attention_mask", "text_memory", "text_embeds")
+        values = dict(zip(names, language.run(list(names), {"tokens": text_tokens(self.tokenizer, prompt)})))
+        self.language_cache[prompt] = values
+        if len(self.language_cache) > 64:
+            self.language_cache.popitem(last=False)
+        return values
 
     def predict(self, image_path, prompt, threshold, *, box=None, encoded=None):
+        if encoded is None:
+            encoded = self.encode_image(image_path)
+        _, width, height = encoded
+        if self.encoded_image is None or encoded is not self.encoded_image[1]:
+            masks, scores = self.decode(encoded, prompt, box)
+            return masks, scores, width, height
+        # The ONNX graph returns raw results. The worker filters and crops them per task.
+        key = prompt, tuple(box) if box is not None else None
+        if key in self.decode_cache:
+            self.decode_cache.move_to_end(key)
+            masks, scores = self.decode_cache[key]
+            return masks, scores, width, height
+        masks, scores = self.decode(encoded, prompt, box)
+        size = masks.nbytes + scores.nbytes
+        if 0 < size <= MAX_DECODE_CACHE_BYTES:
+            while self.decode_cache_bytes + size > MAX_DECODE_CACHE_BYTES:
+                _, (old_masks, old_scores) = self.decode_cache.popitem(last=False)
+                self.decode_cache_bytes -= old_masks.nbytes + old_scores.nbytes
+            self.decode_cache[key] = masks, scores
+            self.decode_cache_bytes += size
+        return masks, scores, width, height
+
+    def decode(self, encoded, prompt, box):
         import numpy as np
 
-        image_outputs, width, height = encoded if encoded is not None else self.encode_image(image_path)
-        language = self.sessions["sam3_language_encoder.onnx"]
-        language_outputs = dict(zip((value.name for value in language.get_outputs()),
-                                    language.run(None, {"tokens": text_tokens(self.tokenizer, prompt)})))
+        image_outputs, width, height = encoded
+        language_outputs = self.encode_prompt(prompt)
         coordinates = np.zeros((1, 1, 4), dtype=np.float32)
         if box is not None:
             left, top, right, bottom = box
             coordinates[0, 0] = [(left + right) / (2 * width), (top + bottom) / (2 * height),
                                  (right - left) / width, (bottom - top) / height]
-        decoder = self.sessions["sam3_decoder.onnx"]
+        decoder = self.sessions[DECODER]
         inputs = {**image_outputs, "original_height": np.array(height, dtype=np.int64),
                   "original_width": np.array(width, dtype=np.int64),
                   "language_mask": language_outputs["text_attention_mask"],
@@ -145,6 +209,19 @@ class Sam3OnnxRuntime:
                   "box_coords": coordinates,
                   "box_labels": np.ones((1, 1), dtype=np.int64),
                   "box_masks": np.full((1, 1), box is None, dtype=np.bool_)}
-        output = dict(zip((value.name for value in decoder.get_outputs()),
-                          decoder.run(None, {value.name: inputs[value.name] for value in decoder.get_inputs()})))
-        return output["masks"], output["scores"], width, height
+        names = ("masks", "scores")
+        inputs = {value.name: inputs[value.name] for value in decoder.get_inputs()}
+        if self.device == "cuda":
+            binding = decoder.io_binding()
+            for name, value in inputs.items():
+                if name in image_outputs:
+                    binding.bind_ortvalue_input(name, value)
+                else:
+                    binding.bind_cpu_input(name, value)
+            for name in names:
+                binding.bind_output(name, "cpu")
+            decoder.run_with_iobinding(binding)
+            masks, scores = binding.copy_outputs_to_cpu()
+        else:
+            masks, scores = decoder.run(list(names), inputs)
+        return masks, scores

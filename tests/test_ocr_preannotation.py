@@ -1,18 +1,21 @@
 import hashlib
 import io
 import json
+import runpy
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from labelpilot import paddleocr_models
 from labelpilot.inference import Inference, Jobs
 from labelpilot.ocr_runtime import PaddleOCRRuntime
-from labelpilot.paddleocr_models import inspect_model, model_signature
+from labelpilot.paddleocr_models import inspect_model, model_files, model_signature
 from labelpilot.server import create_app
 from labelpilot.store import Problem, Store
 
@@ -189,11 +192,18 @@ def test_model_identity_hashes_yaml_and_weight_changes(tmp_path):
         inspect_model(str(recognition), "recognition")
 
 
-def test_worker_stages_custom_models_without_changing_sources(tmp_path, monkeypatch):
+@pytest.mark.parametrize("renaming", ["none", "weights", "all"])
+def test_worker_stages_custom_models_without_changing_sources(tmp_path, monkeypatch, renaming):
     runtime = make_runtime(tmp_path)
     recognition = make_model(tmp_path / "中文路径")
+    if renaming == "weights":
+        (recognition / "inference.pdiparams").rename(recognition / "华炬识别 V2.pdiparams")
+    elif renaming == "all":
+        for file in recognition.iterdir():
+            file.rename(file.with_name("华炬识别 V2" + file.suffix))
+    selection = recognition if renaming == "none" else recognition / "华炬识别 V2.pdiparams"
     originals = {file.name: file.read_bytes() for file in recognition.iterdir()}
-    runtime.configure({"text_recognition_model_dir": str(recognition)})
+    runtime.configure({"text_recognition_model_dir": str(selection)})
     monkeypatch.setattr(runtime, "_inspect_models", lambda python, models:
                         {role: inspect_model(path, role) for role, path in models.items()})
     process = Mock(stdin=io.StringIO(), stdout=io.StringIO())
@@ -204,12 +214,102 @@ def test_worker_stages_custom_models_without_changing_sources(tmp_path, monkeypa
     parameters = json.loads(launch.call_args.kwargs["env"]["LABELPILOT_OCR_MODELS"])
     spec = parameters["recognition"]
     assert spec["source_directory"] == str(recognition)
+    assert spec["source_path"] == str(selection)
+    assert spec["files"]["inference.pdiparams"] == ("inference.pdiparams" if renaming == "none" else "华炬识别 V2.pdiparams")
     staged = Path(spec["directory"])
     assert staged.parent.name == "custom_models"
     assert inspect_model(str(staged), "recognition")["sha256"] == spec["sha256"]
     assert {file.name: file.read_bytes() for file in recognition.iterdir()} == originals
     assert runtime.signature == runtime._signature(*runtime._configuration())
     runtime.close()
+
+
+@pytest.mark.parametrize("graph_suffix", [".json", ".pdmodel"])
+@pytest.mark.parametrize("renaming", ["weights", "all"])
+@pytest.mark.parametrize("selection_kind", ["directory", "weights", "graph", "configuration"])
+def test_renamed_model_files_are_paired_by_suffix(tmp_path, graph_suffix, renaming, selection_kind):
+    recognition = make_model(tmp_path / "中文目录", graph="inference" + graph_suffix)
+    names = {}
+    for file in recognition.iterdir():
+        rename = renaming == "all" or file.suffix == ".pdiparams"
+        suffix = ".yaml" if renaming == "all" and file.suffix == ".yml" else file.suffix
+        target = file.with_name("华炬识别 V2" + suffix) if rename else file
+        if rename:
+            file.rename(target)
+        names[file.suffix] = target
+    selections = {"directory": recognition, "weights": names[".pdiparams"],
+                  "graph": names[graph_suffix], "configuration": names[".yml"]}
+    selected = selections[selection_kind]
+    spec = inspect_model(f'"{selected}"', "recognition")
+    assert spec["path"] == str(selected)
+    assert spec["directory"] == str(recognition)
+    assert spec["files"]["inference.pdiparams"] == "华炬识别 V2.pdiparams"
+    assert spec["sha256"]["inference.pdiparams"] == hashlib.sha256(b"weights").hexdigest()
+    assert model_files(str(selected)) == [names[".yml"], names[".pdiparams"], names[graph_suffix]]
+
+
+def test_multiple_models_require_explicit_selection_and_persist_it(tmp_path, monkeypatch):
+    runtime = make_runtime(tmp_path)
+    directory = tmp_path / "shared_models"
+    directory.mkdir()
+    payload = {}
+    for role, token in (("detection", "det"), ("recognition", "rec")):
+        prefix = "huaju_" + token + "_v2"
+        (directory / (prefix + ".yaml")).write_text(f"Global:\n  model_name: PP-OCRv5_server_{token}\n")
+        (directory / (prefix + ".json")).write_bytes(b"graph")
+        selected = directory / (prefix + ".pdiparams")
+        selected.write_bytes(role.encode())
+        payload[f"text_{role}_model_dir"] = str(selected)
+    with pytest.raises(ValueError, match="多个"):
+        model_files(str(directory))
+    status = runtime.configure(payload)
+    for key, selection in payload.items():
+        assert status[key] == selection
+    assert PaddleOCRRuntime(runtime.home)._configuration()[-1] == {
+        "detection": payload["text_detection_model_dir"], "recognition": payload["text_recognition_model_dir"]}
+    recognition = directory / "huaju_rec_v2.json"
+    assert inspect_model(str(recognition), "recognition")["files"]["inference.pdiparams"] == "huaju_rec_v2.pdiparams"
+    with pytest.raises(Problem, match="不能混用"):
+        runtime.configure({"text_detection_model_dir": payload["text_recognition_model_dir"]})
+    before = runtime.config_path.read_bytes()
+    with pytest.raises(Problem, match="多个"):
+        runtime.configure({"text_recognition_model_dir": str(directory)})
+    assert runtime.config_path.read_bytes() == before
+    signature = model_signature(payload["text_recognition_model_dir"])
+    Path(payload["text_detection_model_dir"]).write_bytes(b"different detection weights")
+    assert model_signature(payload["text_recognition_model_dir"]) == signature
+    Path(payload["text_recognition_model_dir"]).write_bytes(b"updated recognition weights")
+    assert model_signature(payload["text_recognition_model_dir"]) != signature
+    monkeypatch.setattr(runtime, "_inspect_models", lambda python, models:
+                        {role: inspect_model(path, role) for role, path in models.items()})
+    process = Mock(stdin=io.StringIO(), stdout=io.StringIO())
+    process.poll.return_value = None
+    launch = Mock(return_value=process)
+    monkeypatch.setattr("labelpilot.ocr_runtime.subprocess.Popen", launch)
+    runtime._start_worker(*runtime._configuration())
+    staged = json.loads(launch.call_args.kwargs["env"]["LABELPILOT_OCR_MODELS"])
+    for role, spec in staged.items():
+        selected = Path(payload[f"text_{role}_model_dir"])
+        assert spec["source_path"] == str(selected)
+        assert (Path(spec["directory"]) / "inference.pdiparams").read_bytes() == selected.read_bytes()
+    runtime.close()
+
+
+def test_renamed_models_reject_ambiguous_companions_and_empty_files(tmp_path):
+    recognition = make_model(tmp_path)
+    weights = recognition / "custom.PDIPARAMS"
+    (recognition / "inference.pdiparams").rename(weights)
+    assert model_files(str(weights))[1] == weights
+    extra_graph = recognition / "other.json"
+    extra_graph.write_bytes(b"unrelated graph")
+    with pytest.raises(ValueError, match="多个"):
+        model_files(str(weights))
+    with pytest.raises(ValueError, match="不能混用"):
+        inspect_model(str(recognition / "inference.json"), "detection")
+    extra_graph.unlink()
+    weights.write_bytes(b"")
+    with pytest.raises(ValueError, match="空文件"):
+        inspect_model(str(weights), "recognition")
 
 
 def test_model_change_during_preparation_blocks_worker_start(tmp_path, monkeypatch):
@@ -233,7 +333,7 @@ def test_model_change_during_preparation_blocks_worker_start(tmp_path, monkeypat
 
 @pytest.mark.parametrize("filename", [None, "inference.yml", "inference.json", "inference.pdiparams", "inference.pdmodel"])
 @pytest.mark.parametrize("quotes", ["", '"', "'"])
-def test_pasted_ocr_file_or_directory_path_normalizes_on_save(tmp_path, filename, quotes):
+def test_pasted_ocr_file_or_directory_path_preserves_selection_on_save(tmp_path, filename, quotes):
     runtime = make_runtime(tmp_path)
     recognition = make_model(tmp_path)
     if filename == "inference.pdmodel":
@@ -241,7 +341,7 @@ def test_pasted_ocr_file_or_directory_path_normalizes_on_save(tmp_path, filename
     chosen = recognition / filename if filename else recognition
     selected = f"  {quotes}{chosen}{quotes}  "
     status = runtime.configure({"text_recognition_model_dir": selected})
-    assert status["text_recognition_model_dir"] == str(recognition)
+    assert status["text_recognition_model_dir"] == str(chosen)
     assert status["model_selection_available"] is True
 
 
@@ -291,6 +391,9 @@ def test_ocr_browsing_uses_shared_model_endpoint_and_never_loads_weights(tmp_pat
     (recognition / "best.pt").write_bytes(b"YOLO model")
     (recognition / "inference.pdmodel").write_bytes(b"legacy graph")
     (recognition / "training.pdparams").write_bytes(b"training checkpoint")
+    (recognition / "自定义识别.PDIPARAMS").write_bytes(b"custom weights")
+    (recognition / "自定义识别.yaml").write_bytes(b"custom configuration")
+    (recognition / "自定义识别.json").write_bytes(b"custom graph")
     (recognition / "nested").mkdir()
     inspect = Mock(side_effect=AssertionError("Browsing must not inspect or load a model"))
     monkeypatch.setattr(app.state.inference.ocr_runtime, "_inspect_models", inspect)
@@ -304,11 +407,14 @@ def test_ocr_browsing_uses_shared_model_endpoint_and_never_loads_weights(tmp_pat
         result = client.post(address, json=request, headers=headers).json()
         assert result["path"] == str(recognition)
         assert {row["name"] for row in result["files"]} == {
-            "inference.json", "inference.yml", "inference.pdiparams", "inference.pdmodel"}
+            "inference.json", "inference.yml", "inference.pdiparams", "inference.pdmodel",
+            "自定义识别.PDIPARAMS", "自定义识别.yaml", "自定义识别.json"}
         assert [row["name"] for row in result["directories"]] == ["nested"]
         request["path"] = f'"{recognition / "inference.json"}"'
         result = client.post(address, json=request, headers=headers).json()
         assert result["path"] == str(recognition)
+        request["path"] = str(recognition / "自定义识别.PDIPARAMS")
+        assert client.post(address, json=request, headers=headers).json()["path"] == str(recognition)
         default = client.post(address, json={"kind": "ocr"}, headers=headers)
         assert default.status_code == 200
         for path in (str(tmp_path / "missing"), "bad\x00path", "relative", str(recognition / "best.pt"), []):
@@ -332,3 +438,29 @@ def test_custom_model_identity_is_recorded_in_reviewable_prediction(tmp_path, mo
     assert prediction["provenance"]["recognition_model"] == identity["name"]
     assert prediction["provenance"]["models"]["recognition"] == identity
     assert prediction["provenance"]["human_reviewed"] is False
+
+
+def test_worker_accepts_legacy_staged_model_identity(tmp_path, monkeypatch):
+    runtime = make_runtime(tmp_path)
+    recognition = make_model(tmp_path)
+    spec = inspect_model(str(recognition), "recognition")
+    legacy = {key: spec[key] for key in ("name", "directory", "sha256")}
+    legacy["source_directory"] = str(recognition)
+    image = tmp_path / "panel.png"
+    Image.new("RGB", (80, 40), "white").save(image)
+    engine = Mock()
+    engine.predict.return_value = [{}]
+    monkeypatch.setitem(sys.modules, "paddleocr_models", paddleocr_models)
+    monkeypatch.setitem(sys.modules, "paddleocr", SimpleNamespace(PaddleOCR=Mock(return_value=engine)))
+    monkeypatch.setenv("LABELPILOT_OCR_MODELS", json.dumps({"recognition": legacy}))
+    monkeypatch.setenv("LABELPILOT_OCR_DEVICE", "cpu")
+    request = {"id": "legacy", "command": "predict", "image_path": str(image)}
+    monkeypatch.setattr(sys, "argv", [str(runtime.worker_path)])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request) + '\n{"command":"shutdown"}\n'))
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    runpy.run_path(str(runtime.worker_path), run_name="__main__")
+    response = json.loads(output.getvalue())
+    assert response["ok"]
+    assert response["runtime"]["models"]["recognition"]["directory"] == str(recognition)
+    assert response["runtime"]["models"]["recognition"]["sha256"] == legacy["sha256"]

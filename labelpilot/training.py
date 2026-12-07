@@ -121,6 +121,8 @@ class TrainingJobs:
 
     def start(self, project_id, payload, *, task_id=None, starting_weights=None, expected_dataset=None):
         project = self.store.project(project_id)
+        if project.task_type == "multitask":
+            raise Problem("请先导出多任务完整包，再使用各任务训练格式单独训练", 422)
         if project.task_type == "ocr":
             raise Problem("请导出 PaddleOCR 数据后单独训练文字模型；OCR 不使用 YOLO 一键训练", 422)
         options = training_options(project, payload)

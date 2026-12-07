@@ -61,24 +61,65 @@ def detection_entries(document):
     return entries
 
 
-def recognition_crop(image, points):
+def ignore_transcription(shape):
+    if shape.get("readability", "readable") == "readable":
+        shape["readability"] = "partial"
+        if "value_decimal" in shape:
+            shape["value_decimal"] = None
+
+
+def recognition_rectangle(points):
     import cv2
     import numpy as np
 
     corners = np.asarray(points, dtype=np.float32)
-    if len(corners) != 4 or not cv2.isContourConvex(corners):
+    masked = len(corners) != 4 or not cv2.isContourConvex(corners)
+    if masked:
         corners = cv2.boxPoints(cv2.minAreaRect(corners))
-        mask = Image.new("L", image.size, 0)
-        ImageDraw.Draw(mask).polygon([tuple(point) for point in points], fill=255)
-        image = Image.composite(image, Image.new("RGB", image.size, "white"), mask)
     center = corners.mean(axis=0)
     order = np.argsort(np.arctan2(corners[:, 1] - center[1], corners[:, 0] - center[0]))
     corners = corners[order]
     corners = np.roll(corners, -int(np.argmin(corners.sum(axis=1))), axis=0)
     width = max(1, math.ceil(max(np.linalg.norm(corners[1] - corners[0]), np.linalg.norm(corners[2] - corners[3]))))
     height = max(1, math.ceil(max(np.linalg.norm(corners[3] - corners[0]), np.linalg.norm(corners[2] - corners[1]))))
+    return corners, width, height, masked
+
+
+def recognition_dimensions(points):
+    _, width, height, _ = recognition_rectangle(points)
+    return width, height
+
+
+def recognition_samples(image, entries, augmentation):
+    from .augmentation_geometry import orthogonal_geometry, transform_point
+
+    operations = (augmentation or {}).get("operations", {})
+    angle = (-operations.get("rotation_degrees", 0)) % 360
+    matrix, _, transpose = orthogonal_geometry(*image.size, operations.get("horizontal_flip", False), angle)
+    normalized = image.transpose(transpose) if transpose is not None else image
+    try:
+        for index, entry in enumerate(entries, 1):
+            if entry["transcription"] != "###":
+                points = entry["points"]
+                if transpose is not None:
+                    points = [transform_point(point, matrix) for point in points]
+                yield index, entry["transcription"], recognition_crop(normalized, points)
+    finally:
+        if normalized is not image:
+            normalized.close()
+
+
+def recognition_crop(image, points):
+    import cv2
+    import numpy as np
+
+    corners, width, height, masked = recognition_rectangle(points)
     if width < 2 or height < 2:
         raise ValueError("可读文字区域太小，无法生成识别裁剪；请检查标注范围")
+    if masked:
+        mask = Image.new("L", image.size, 0)
+        ImageDraw.Draw(mask).polygon([tuple(point) for point in points], fill=255)
+        image = Image.composite(image, Image.new("RGB", image.size, "white"), mask)
     target = np.asarray([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], dtype=np.float32)
     transform = cv2.getPerspectiveTransform(corners, target)
     cropped = cv2.warpPerspective(np.asarray(image), transform, (width, height),
@@ -102,18 +143,16 @@ def write_ocr_annotation(archive, document, image_name, subset, split_config, re
     with Image.open(io.BytesIO(archive.read(image_name))) as original:
         original.load()
         with original.convert("RGB") as image:
-            for index, entry in enumerate(entries):
-                if entry["transcription"] == "###":
-                    continue
-                crop = recognition_crop(image, entry["points"])
-                crop_name = f"recognition{suffix}/{stem}_{index + 1:04d}.png"
+            for index, transcription, crop in recognition_samples(
+                    image, entries, document.get("labelpilot", {}).get("augmentation")):
+                crop_name = f"recognition{suffix}/{stem}_{index:04d}.png"
                 with io.BytesIO() as buffer:
                     crop.save(buffer, format="PNG")
                     archive.writestr(crop_name, buffer.getvalue())
                 with Image.open(io.BytesIO(archive.read(crop_name))) as decoded:
                     if decoded.mode != "RGB" or decoded.size != crop.size or decoded.tobytes() != crop.tobytes():
                         raise ValueError("OCR 识别裁剪回读不一致")
-                recognition.append(crop_name + "\t" + entry["transcription"])
+                recognition.append(crop_name + "\t" + transcription)
 
 
 def verify_ocr_annotation(archive, document, image_name, subset, split_config, records):
@@ -142,7 +181,7 @@ def finish_ocr_export(archive, records, manifest):
     manifest["ocr"] = {"splits": counts, "ignore_transcription": "###",
                         "recognition_policy": "human_readable_only", "crop_format": "lossless_png"}
     augmentation_note = ("OCR 导出增强：仅从已审核训练原图生成，验证 / 测试集不增强；原图保留。\n"
-                         "仅做保守外观变化，不镜像、不旋转、不裁切；文字原文、属性和多边形顶点保持不变。\n"
+                         "几何方案同步更新文字区域；翻转和旋转的识别裁剪恢复到原图方向。折角截断或合成后过小的文字标为检测忽略。\n"
                          "增强图保存为 PNG，识别裁剪从对应增强图重新生成；部分可读 / 不可读区域仍不生成识别样本。\n"
                          "增强不等于新增真实场景，增强副本未逐张人工审核；细小文字请抽查清晰度，不合适时使用轻量方案或不增强。\n"
                          if manifest.get("augmentation") else "")

@@ -59,7 +59,9 @@ def main():
                             actual = inspect_model(spec["directory"], role)
                             if actual["sha256"] != spec["sha256"] or actual["name"] != spec["name"]:
                                 raise ValueError("OCR 模型缓存与已选择权重不一致，已阻止推理")
-                            models[role] = {**actual, "directory": spec["source_directory"]}
+                            models[role] = {**actual, "directory": spec["source_directory"],
+                                            "path": spec.get("source_path", spec["source_directory"]),
+                                            "files": spec.get("files", actual["files"])}
                             parameters[f"text_{role}_model_dir"] = spec["directory"]
                         else:
                             models[role] = {"name": default_name, "directory": None}

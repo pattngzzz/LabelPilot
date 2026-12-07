@@ -161,11 +161,17 @@ def load_incremental(project, format_name, options, *, checkpoint=None, progress
             raise Problem("所选目录存在数据集文件但缺少 export_manifest.json，无法安全增量合并；请完整导出到新目录", 422)
         return None
     try:
-        state = IncrementalExport(root, manifest_path.read_bytes())
+        if format_name == "multitask":
+            from .multitask_incremental import MultitaskIncremental
+            state = MultitaskIncremental(root, manifest_path.read_bytes())
+        else:
+            state = IncrementalExport(root, manifest_path.read_bytes())
         state.checkpoint = checkpoint
         state.progress = progress
         state.file_cache = file_cache
         manifest = state.manifest
+        if manifest.get("export_task") != getattr(project, "export_task", None):
+            raise Problem("目标数据集的来源任务层不一致，请选择相同任务层或完整导出到新目录", 422)
         if (manifest["project"] != project.id and not merge_projects or manifest["format"] != format_name
                 or manifest["task_type"] != (options.get("output_task") or project.task_type)
                 or manifest["include_images"] != options.get("include_images", True)):
@@ -180,6 +186,10 @@ def load_incremental(project, format_name, options, *, checkpoint=None, progress
                 or any(entry["status"] != "reviewed" for entry in manifest["items"] if "source_id" not in entry)):
             raise Problem("跨项目合并仅支持已人工审核、包含原图的 PaddleOCR 或 YOLO 目标检测数据集；来源任务必须一致", 422)
         classes = manifest["classes"]
+        if format_name == "multitask":
+            from .multitask import enabled_tasks
+            if manifest.get("task_types") != enabled_tasks(project.config) or project.names[:len(classes)] != classes:
+                raise Problem("多任务增量必须保持任务列表及旧类别 ID / 顺序，新类别只能追加", 422)
         if (not isinstance(classes, list) or not classes or len(set(classes)) != len(classes)
                 or any(not isinstance(name, str) or not name.strip() for name in classes)):
             raise ValueError("classes")
@@ -862,7 +872,10 @@ class IncrementalExport:
 
 def record_metadata(dataset, manifest):
     manifest["metadata_files"] = {}
+    item_files = {name for entry in manifest["items"] for name in entry.get("files", {})} if manifest["format"] == "multitask" else set()
     for name in dataset.members:
+        if name in item_files:
+            continue
         if name != "export_manifest.json" and not name.startswith(("images/", "labels/", "masks/", "recognition/")):
             if name.startswith("annotations/") and name.removeprefix("annotations/") not in ("train.json", "val.json", "test.json"):
                 continue

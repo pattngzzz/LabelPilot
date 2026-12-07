@@ -31,7 +31,7 @@ def initial_directory(value):
 
 
 def select_images(mode, path=None):
-    if mode not in ("file", "folder", "export_folder", "sam3_python", "sam3_checkpoint", "sam3_onnx"):
+    if mode not in ("file", "folder", "export_folder", "sam3_python", "sam3_checkpoint", "sam3_onnx", "hand_model"):
         raise Problem("请选择图片文件或文件夹", 422)
     initial = initial_directory(path)
     if not PICKER_LOCK.acquire(blocking=False):
@@ -60,6 +60,13 @@ def select_images(mode, path=None):
             raise Problem("所选路径无效或图片超过 10000 张，请重新选择", 422)
         if not selected:
             return {"cancelled": True}
+        if mode == "hand_model":
+            if len(selected) != 1:
+                raise Problem("请选择一个手部模型文件", 422)
+            file = Path(selected[0]).resolve()
+            if not file.is_file() or file.suffix.lower() not in (".task", ".pt"):
+                raise Problem("请选择本地 MediaPipe .task 或 21 点 YOLO .pt 模型", 422)
+            return {"cancelled": False, "path": str(file)}
         if mode in ("sam3_python", "sam3_checkpoint"):
             if len(selected) != 1:
                 raise Problem("請只选择一个 SAM3 文件", 422)
@@ -119,6 +126,11 @@ def show_dialog(mode, path):
             title = "LabelPilot · 选择 SAM3 Python 环境" if mode == "sam3_python" else "LabelPilot · 选择 SAM3 权重文件"
             filetypes = [("Python", "python.exe")] if mode == "sam3_python" else [("SAM3 权重", "*.pt *.pth")]
             selected = filedialog.askopenfilename(title=title, filetypes=filetypes, **options)
+            return [selected] if selected else []
+        if mode == "hand_model":
+            selected = filedialog.askopenfilename(title="LabelPilot · 选择手部姿态模型", filetypes=[
+                ("MediaPipe / YOLO", "*.task *.pt"),
+            ], **options)
             return [selected] if selected else []
         return list(filedialog.askopenfilenames(
             title="LabelPilot · 选择待标注图片（可多选）",

@@ -1,3 +1,5 @@
+from collections import OrderedDict
+
 import numpy as np
 import pytest
 import sys
@@ -110,6 +112,75 @@ def test_onnx_tokens_zero_pad_and_reject_silent_truncation():
         sam3_onnx.text_tokens(tokenizer, "long prompt")
 
 
+def test_onnx_reuses_identical_image_bytes_and_reencodes_a_replaced_image(tmp_path):
+    model = sam3_onnx.Sam3OnnxRuntime.__new__(sam3_onnx.Sam3OnnxRuntime)
+    calls = []
+    model.device = "cpu"
+    model.encoded_image = None
+    model.decode_cache = OrderedDict()
+    model.decode_cache_bytes = 0
+    model.image_features = ["features"]
+    model.sessions = {"sam3_image_encoder.onnx": SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="image", shape=[3, 8, 8], type="tensor(uint8)")],
+        run=lambda names, inputs: [calls.append(names) or inputs["image"]])}
+    image = tmp_path / "frame.png"
+    Image.new("RGB", (32, 24), "red").save(image)
+    duplicate = tmp_path / "copy.png"
+    duplicate.write_bytes(image.read_bytes())
+    first = model.encode_image(image)
+    assert model.encode_image(duplicate) is first
+    model.decode_cache["old"] = (np.zeros(8, dtype=np.uint8), np.zeros(1, dtype=np.float32))
+    model.decode_cache_bytes = 12
+    Image.new("RGB", (32, 24), "blue").save(image)
+    second = model.encode_image(image)
+    assert np.array_equal(second[0]["features"][:, 0, 0], [0, 0, 255])
+    assert first[1:] == second[1:] == (32, 24)
+    assert calls == [["features"], ["features"]]
+    assert not model.decode_cache and model.decode_cache_bytes == 0
+
+
+def test_onnx_prompt_cache_is_bounded_and_reuses_same_label():
+    model = sam3_onnx.Sam3OnnxRuntime.__new__(sam3_onnx.Sam3OnnxRuntime)
+    calls = []
+    model.language_cache = OrderedDict()
+    model.tokenizer = SimpleNamespace(encode=lambda prompt: SimpleNamespace(ids=[49406, 100, 49407]))
+    model.sessions = {"sam3_language_encoder.onnx": SimpleNamespace(
+        run=lambda names, inputs: calls.append(names) or [object() for _ in names])}
+    first = model.encode_prompt("part")
+    for index in range(64):
+        assert model.encode_prompt("part") is first
+        model.encode_prompt(str(index))
+    assert len(calls) == 65
+    assert len(model.language_cache) == 64
+    assert "0" not in model.language_cache and model.encode_prompt("part") is first
+
+
+def test_onnx_decoder_reuses_only_the_same_prompt_and_box_and_bounds_cache(monkeypatch):
+    model = sam3_onnx.Sam3OnnxRuntime.__new__(sam3_onnx.Sam3OnnxRuntime)
+    encoded = {}, 4, 3
+    model.encoded_image = b"digest", encoded
+    model.decode_cache = OrderedDict()
+    model.decode_cache_bytes = 0
+    monkeypatch.setattr(sam3_onnx, "MAX_DECODE_CACHE_BYTES", 32)
+    calls = []
+
+    def decode(features, prompt, box):
+        assert features is encoded
+        calls.append((prompt, box))
+        return np.ones((1, 3, 4), dtype=bool), np.array([.8], dtype=np.float32)
+
+    model.decode = decode
+    first_box = [0, 0, 2, 2]
+    first, *_ = model.predict(None, "part", .35, box=first_box, encoded=encoded)
+    second, *_ = model.predict(None, "part", .8, box=first_box, encoded=encoded)
+    assert first is second and len(calls) == 1
+    model.predict(None, "part", .35, box=[0, 0, 3, 3], encoded=encoded)
+    model.predict(None, "hand", .35, box=first_box, encoded=encoded)
+    assert len(calls) == 3
+    assert list(model.decode_cache) == [("part", (0, 0, 3, 3)), ("hand", tuple(first_box))]
+    assert model.decode_cache_bytes == 32
+
+
 def test_onnx_cuda_refuses_whole_model_cpu_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(sam3_onnx, "validate_bundle", lambda root: tmp_path)
     monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(
@@ -118,6 +189,50 @@ def test_onnx_cuda_refuses_whole_model_cpu_fallback(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)))
     with pytest.raises(RuntimeError, match="未回退到 CPU"):
         sam3_onnx.Sam3OnnxRuntime(tmp_path, "cuda")
+
+
+def test_onnx_cuda_passes_encoder_device_features_directly_into_decoder(tmp_path):
+    class Binding:
+        def __init__(self):
+            self.cpu, self.device, self.outputs = {}, {}, {}
+
+        def bind_cpu_input(self, name, value):
+            self.cpu[name] = value
+
+        def bind_ortvalue_input(self, name, value):
+            self.device[name] = value
+
+        def bind_output(self, name, device):
+            self.outputs[name] = device
+
+    feature = object()
+    encoder = Binding()
+    encoder.get_outputs = lambda: [feature]
+    decoder = Binding()
+    mask, scores = np.ones((1, 1, 24, 32), dtype=bool), np.array([.9], dtype=np.float32)
+    decoder.copy_outputs_to_cpu = lambda: [mask, scores]
+    model = sam3_onnx.Sam3OnnxRuntime.__new__(sam3_onnx.Sam3OnnxRuntime)
+    model.device = "cuda"
+    model.encoded_image = None
+    model.decode_cache = OrderedDict()
+    model.image_features = ["features"]
+    model.encode_prompt = lambda prompt: dict.fromkeys(("text_attention_mask", "text_memory", "text_embeds"), np.zeros(1))
+    model.sessions = {
+        sam3_onnx.IMAGE_ENCODER: SimpleNamespace(io_binding=lambda: encoder,
+            run_with_iobinding=lambda binding: None,
+            get_inputs=lambda: [SimpleNamespace(name="image", shape=[3, 8, 8], type="tensor(uint8)")]),
+        sam3_onnx.DECODER: SimpleNamespace(io_binding=lambda: decoder,
+            run_with_iobinding=lambda binding: None,
+            get_inputs=lambda: [SimpleNamespace(name=name) for name in (
+                "features", "original_height", "original_width", "language_mask", "box_coords")]),
+    }
+    image = tmp_path / "frame.png"
+    Image.new("RGB", (32, 24)).save(image)
+    result = model.predict(image, "part", .35, box=[0, 0, 16, 12])
+    assert encoder.outputs == {"features": "cuda"}
+    assert decoder.device == {"features": feature} and "features" not in decoder.cpu
+    assert decoder.outputs == {"masks": "cpu", "scores": "cpu"}
+    assert result[0] is mask and result[1] is scores and result[2:] == (32, 24)
 
 
 def test_sam3_candidates_filter_scores_and_reject_shifted_dimensions():

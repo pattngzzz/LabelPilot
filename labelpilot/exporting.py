@@ -15,8 +15,8 @@ from typing import Optional
 
 from PIL import Image
 
-from .augmentation import augmentation_image, augmented_variants, plan_augmentation, validate_augmented_sample
-from .augmentation_geometry import AugmentationSources, GEOMETRIC_PRESETS, source_signature
+from .augmentation import augmentation_image, augmented_variants, plan_augmentation, validate_augmented_sample, variant_settings
+from .augmentation_geometry import AugmentationSources, GEOMETRIC_PRESETS, augmented_semantic_mask, source_signature
 from .ocr import detection_entries, finish_ocr_export, verify_ocr_annotation, write_ocr_annotation
 from .export_acceleration import ExportAcceleration, cache_key, export_workers
 from .incremental_export import annotation_content_hash, file_stamp, load_incremental, record_entry
@@ -68,7 +68,7 @@ def assign_groups(rows, unit, active, targets, rng):
     return assignments, counts
 
 
-def plan_splits(rows, options, incremental=None):
+def plan_splits(rows, options, incremental=None, *, preserve_source=False):
     settings = options.get("split")
     if settings is None:
         if incremental:
@@ -89,6 +89,19 @@ def plan_splits(rows, options, incremental=None):
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 4294967295:
         raise Problem("随机种子必须为 0 到 4294967295 的整数", 422)
     active = [name for name in SPLIT_NAMES if ratios[name] > 0]
+    if preserve_source:
+        assignments = {row["id"]: row.get("source_split") for row in rows}
+        if any(subset not in SPLIT_NAMES for subset in assignments.values()):
+            raise Problem("原项目导入图缺少来源划分，不能自动重新分配", 422)
+        if incremental:
+            old = incremental.manifest["split_config"]
+            if not old or old["unit"] != unit:
+                raise Problem("增量导出不能改变是否划分或划分单位", 422)
+            if any(identity in incremental.originals and incremental.originals[identity]["split"] != subset
+                   for identity, subset in assignments.items()):
+                raise Problem("原项目分区与旧多任务导出包不一致，请完整导出", 422)
+        config = {**ratios, "seed": seed, "unit": unit, "method": "preserved_source_split"}
+        return assignments, config, {subset: sum(value == subset for value in assignments.values()) for subset in SPLIT_NAMES}
     if incremental:
         return incremental.assignments(rows, settings, ratios, seed, unit)
     targets = {name: len(rows) * ratios[name] / 100 for name in SPLIT_NAMES}
@@ -160,7 +173,10 @@ def output_document(plan, document):
             shape.update(shape_type="rectangle", points=[[left, top], [right, bottom]])
             shape.pop("contour_source", None)
     elif plan.output_task == "segment" or plan.project.task_type == "segment" and plan.format_name == "yolo":
-        if any(shape["shape_type"] != "polygon" for shape in document["shapes"]):
+        if plan.format_name == "yolo" and any(shape["shape_type"] == "mask" for shape in document["shapes"]):
+            raise Problem("YOLO 分割不能无损表达像素掩膜的孔洞或多区域，请选择 COCO / Labelme 保留完整掩膜", 422)
+        allowed = ("polygon", "mask") if plan.format_name in ("labelme", "coco") else ("polygon",)
+        if any(shape["shape_type"] not in allowed for shape in document["shapes"]):
             raise Problem("实例分割导出仍有未生成轮廓的检测框；请补全轮廓后导出，不会静默丢弃对象", 422)
     if plan.format_name == "yolo" and any(not 0 <= horizontal <= document["imageWidth"] or not 0 <= vertical <= document["imageHeight"]
                                         for shape in document["shapes"] for horizontal, vertical in shape["points"]):
@@ -175,9 +191,27 @@ def output_project(plan):
     return project
 
 
+def export_semantic_mask(project, document, width, height):
+    return augmented_semantic_mask(document, project.names, getattr(project, "export_task", None) == "semantic")
+
+
 def prepare_export(store, project_id, options, *, include_documents=False, checkpoint=None, progress=None,
                    allow_empty_cleaning=False, folder_export=False):
     project = store.project(project_id)
+    if project.task_type == "multitask":
+        if options.get("export_task") is not None:
+            from .multitask import TaskExportView
+            if options.get("format") == "multitask":
+                raise Problem("联合包不能同时选择单任务层，请选择对应任务格式", 422)
+            if options.get("merge_projects"):
+                raise Problem("多任务项目的单层导出暂不支持跨项目合并", 422)
+            return prepare_export(TaskExportView(store, project_id, options["export_task"]), project_id, options,
+                                  include_documents=True, checkpoint=checkpoint, progress=progress,
+                                  allow_empty_cleaning=allow_empty_cleaning, folder_export=folder_export)
+        from .multitask_export import prepare_bundle
+        return prepare_bundle(store, project, options, checkpoint=checkpoint, progress=progress, folder_export=folder_export)
+    if options.get("export_task") is not None and options["export_task"] != getattr(project, "export_task", None):
+        raise Problem("只有同图多任务项目可以选择导出任务层", 422)
     output_task = options.get("output_task")
     if output_task is not None and (project.task_type not in ("detect", "segment") or output_task not in ("detect", "segment")):
         raise Problem("检测 / 实例分割导出仅支持框和轮廓项目", 422)
@@ -245,7 +279,8 @@ def prepare_export(store, project_id, options, *, include_documents=False, check
             raise Problem(f"清洗后没有可用图片。图片不可用 {counts['unreadable']} 张，标注异常 {counts['annotation']} 张，冲突副本 {counts['conflict']} 张", 422)
     if incremental and incremental.multi_project:
         rows = incremental.bind_sources(store, project, rows, checkpoint)
-    assignments, split_config, split_counts = plan_splits(rows, options, incremental) if rows else ({}, None, None)
+    assignments, split_config, split_counts = plan_splits(rows, options, incremental,
+        preserve_source=bool(getattr(project, "export_task", None) and project.config.get("labprism_root"))) if rows else ({}, None, None)
     plan = ExportPlan(project, format_name, batch, reviewed_only, include_images, rows,
                       listing["filtered"] - len(rows), assignments, split_config, split_counts, cleaning, augmentation, output_task,
                       incremental=incremental)
@@ -327,9 +362,11 @@ def cleaning_summary(excluded):
 def export_fingerprint(plan, sources):
     item_versions = [
         (row["id"], row.get("export_id"), row.get("augmentation_input_sha256"), row["photo_id"], row.get("version", 0), row["status"], row["source_group"],
-         row["image_sha256"], plan.assignments[row["id"]], sources.get(row["id"])) for row in plan.rows
+         row["image_sha256"], plan.assignments[row["id"]], sources.get(row["id"]),
+         row.get("multitask_digest"), row.get("source_fingerprint")) for row in plan.rows
     ]
-    snapshot = (plan.project.id, plan.project.names, plan.format_name, plan.batch, plan.reviewed_only,
+    snapshot = (plan.project.id, plan.project.names, plan.project.config.get("task_types"),
+                getattr(plan.project, "export_task", None), plan.format_name, plan.batch, plan.reviewed_only,
                 plan.include_images, plan.excluded, plan.split_config, plan.cleaning, plan.augmentation, plan.output_task,
                 plan.incremental.baseline_hash if plan.incremental else None,
                 plan.incremental.references if plan.incremental else None, item_versions)
@@ -381,6 +418,10 @@ def export_capacity(plan, destination, checkpoint=None, progress=None):
             estimated += pixels * 3 * len(document.get("shapes", [])) * (1 + variants)
         elif plan.project.task_type == "semantic":
             estimated += pixels * (1 + variants)
+        elif plan.project.task_type == "multitask":
+            layers = document.get("tasks", {})
+            estimated += pixels * (len(layers.get("segment", {}).get("document", {}).get("shapes", []))
+                                   + 3 * len(layers.get("ocr", {}).get("document", {}).get("shapes", [])) + 1) * (1 + variants)
     if progress:
         progress("估算本次写入空间", len(plan.rows), len(plan.rows), "")
     available = None
@@ -401,6 +442,9 @@ def export_capacity(plan, destination, checkpoint=None, progress=None):
 
 
 def describe_export(store, plan, *, checkpoint=None, progress=None):
+    if plan.project.task_type == "multitask":
+        from .multitask_export import describe_bundle
+        return describe_bundle(store, plan, checkpoint=checkpoint, progress=progress)
     subsets = [name for name in SPLIT_NAMES if plan.split_counts[name]] if plan.split_counts else ["unassigned"]
     class_counts = {name: dict.fromkeys(subsets, 0) for name in plan.project.names}
     source_splits = {}
@@ -630,7 +674,7 @@ def write_annotation(archive, format_name, project, document, image_name, subset
             lines.append(str(project.names.index(shape["label"])) + " " + " ".join(f"{value:.12f}" for value in values))
         archive.writestr(f"labels{suffix}/{base_name}.txt", "\n".join(lines) + ("\n" if lines else ""))
     elif format_name == "mask":
-        mask = semantic_mask(document["shapes"], project.names, width, height)
+        mask = export_semantic_mask(project, document, width, height)
         with io.BytesIO() as buffer:
             mask.save(buffer, format="PNG")
             archive.writestr(f"masks{suffix}/{base_name}.png", buffer.getvalue())
@@ -639,6 +683,11 @@ def write_annotation(archive, format_name, project, document, image_name, subset
         coco["images"].append({"id": image_index, "file_name": image_name,
                                "width": document["imageWidth"], "height": document["imageHeight"]})
         for shape in document["shapes"]:
+            if shape["shape_type"] == "mask":
+                from .multitask_export import coco_record
+                coco["annotations"].append(coco_record(shape, project.names.index(shape["label"]) + 1,
+                    image_index, len(coco["annotations"]) + 1, document["imageWidth"], document["imageHeight"]))
+                continue
             xs, ys = zip(*shape["points"])
             width, height = max(xs) - min(xs), max(ys) - min(ys)
             polygon = shape["points"]
@@ -690,7 +739,7 @@ def verify_export_annotation(archive, format_name, project, document, image_name
             if any(not math.isclose(a, b, rel_tol=0, abs_tol=1e-12) for a, b in zip(actual, expected)):
                 reject("YOLO 坐标与原标注不一致")
     elif format_name == "mask":
-        expected = semantic_mask(shapes, project.names, width, height)
+        expected = export_semantic_mask(project, document, width, height)
         with Image.open(io.BytesIO(archive.read(f"masks{suffix}/{base_name}.png"))) as actual:
             if actual.mode != "L" or actual.size != expected.size or actual.tobytes() != expected.tobytes():
                 reject("语义掩膜像素或尺寸不一致")
@@ -704,6 +753,12 @@ def verify_export_annotation(archive, format_name, project, document, image_name
         if len(annotations) != len(shapes):
             reject("COCO 对象数量不一致")
         for actual, shape in zip(annotations, shapes):
+            if shape["shape_type"] == "mask":
+                from .multitask_export import coco_record
+                expected = coco_record(shape, project.names.index(shape["label"]) + 1, image_index, actual["id"], width, height)
+                if actual != expected:
+                    reject("COCO 像素实例 RLE 或对象属性不一致")
+                continue
             xs, ys = zip(*shape["points"])
             expected_box = [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
             expected_polygon = [[coordinate for point in shape["points"] for coordinate in point]] if shape["shape_type"] == "polygon" else []
@@ -744,6 +799,8 @@ def prepare_export_rows(store, plan, fingerprints, checkpoint, acceleration):
             current["export_source_stat"] = source_state
             if current["version"] != row.get("version", 0) or current["status"] != row["status"]:
                 raise Problem("导出期间标注发生变化，请重试", 409)
+            if getattr(plan.project, "export_task", None) and current["source_fingerprint"] != row.get("source_fingerprint"):
+                raise Problem("导出期间原标注发生变化，请重试", 409)
             if row["id"] in fingerprints and current["source_fingerprint"] != fingerprints[row["id"]]:
                 raise Problem("导出期间原标注发生变化，请重试", 409)
             if plan.cleaning is not None and current["image_sha256"] != row["image_sha256"]:
@@ -774,7 +831,7 @@ def prepare_export_rows(store, plan, fingerprints, checkpoint, acceleration):
             with ExitStack() as context:
                 original = None
                 for offset, preset in enumerate(augmentation["presets"]):
-                    settings = {**augmentation, "preset": preset}
+                    settings = variant_settings(augmentation, preset, plan.project.task_type, plan.format_name)
                     sources = plan.augmentation_sources if preset in GEOMETRIC_PRESETS and preset != "fold" else None
                     independent = {key: value for key, value in settings.items()
                                    if key not in ("presets", "variants_per_image")}
@@ -846,6 +903,11 @@ def prepare_export_rows(store, plan, fingerprints, checkpoint, acceleration):
 
 
 def write_members(store, plan, archive, fingerprints, *, checkpoint=None, progress=None, verify=False, acceleration=None):
+    if plan.project.task_type == "multitask":
+        from .multitask_export import write_bundle
+        return write_bundle(store, plan, archive, fingerprints, checkpoint=checkpoint, progress=progress, acceleration=acceleration)
+    from .multitask import export_view
+    store = export_view(store, plan.project)
     project, format_name, rows = output_project(plan), plan.format_name, plan.rows
     split_config = plan.split_config
     split_counts = copy.deepcopy(plan.split_counts)
@@ -865,6 +927,10 @@ def write_members(store, plan, archive, fingerprints, *, checkpoint=None, progre
                 {"image": "按图片随机划分，同源 / 视频连续帧及重复图片可能跨集",
                  "source_group": "按任务清单来源组划分，实际比例取决于各组图量",
                  "directory": "按原图文件夹划分，分散在不同文件夹的同源图片可能跨集"}.get(unit, "未划分 train/val/test")}
+    if getattr(plan.project, "export_task", None):
+        manifest.update(source_project_task_type="multitask", export_task=plan.project.export_task)
+        if plan.project.export_task == "semantic":
+            manifest["ignore_index"] = 255
     subsets = [name for name in SPLIT_NAMES if split_counts[name]] if split_config else ["unassigned"]
     categories = [{"id": index + 1, "name": label} for index, label in enumerate(project.names)]
     if project.task_type == "hand_pose":
@@ -996,6 +1062,8 @@ def write_configuration(archive, plan, manifest, *, rewrite=False):
             f"{name}: " + (f"images/{name}" if manifest["split_counts"][name] else "null") + "\n" for name in SPLIT_NAMES)
         if plan.format_name == "mask":
             paths += "masks_dir: masks\n"
+            if manifest.get("ignore_index") is not None:
+                paths += f"ignore_index: {manifest['ignore_index']}\n"
             manifest["mask_classes"] = names
         elif project.task_type == "hand_pose":
             paths += f"kpt_shape: [{HAND_COUNT}, 3]\nflip_idx: {list(range(HAND_COUNT))}\n"

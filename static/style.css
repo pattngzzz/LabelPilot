@@ -408,7 +408,16 @@ dialog.automation-dialog { width: min(1090px, calc(100vw - 24px)); }
 .task-tools input[type="range"] { width: 88px; padding: 0; height: 16px; accent-color: var(--accent); }
 .task-tools output { min-width: 37px; color: var(--accent-text); }
 .task-tools .button { padding: 3px 7px; font-size: 10px; }
+.task-tools select { width: auto; min-width: 115px; padding: 3px 6px; font-size: 11px; }
 .hand-point-editor > .button { margin-bottom: 12px; }
+.hand-joint-map { width: min(100%, 200px); aspect-ratio: 10 / 9; margin: 4px auto 8px; position: relative; }
+.hand-joint-map svg { position: absolute; inset: 0; width: 100%; height: 100%; color: var(--green); }
+.hand-joint-map button { position: absolute; transform: translate(-50%, -50%); width: 20px; height: 20px; padding: 0; border-radius: 50%; background: var(--surface-inset); border: 1px dashed var(--quiet); color: var(--muted); font-size: 10px; }
+.hand-joint-map button[data-visibility="2"] { color: var(--text); border: 1px solid var(--green); }
+.hand-joint-map button[data-visibility="1"] { color: var(--amber); border-color: var(--amber); }
+.hand-joint-map button[aria-pressed="true"] { background: var(--accent); color: #102d35; border: 1px solid var(--accent); z-index: 1; }
+#jointSelectionCount { margin: 0 0 8px; font-size: 11px; }
+#batchPredictShortcut { width: 100%; margin-top: 8px; }
 .task-hint { padding: 8px 11px; color: var(--accent-text); border-left: 2px solid var(--accent-border); background: var(--accent-soft); font-size: 12px; }
 .label-export { display: flex; gap: 6px; }
 .ocr-preview { display: block; width: 100%; height: 110px; object-fit: contain; background: #080d14; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 9px; }
@@ -430,6 +439,10 @@ body[data-task="ocr"] .label-picker { width: min(440px, calc(100vw - 24px)); max
 .managed-project > div:first-child { min-width: 0; }
 .managed-project strong { margin-right: 12px; overflow-wrap: anywhere; }
 .managed-project p { margin: 8px 0 0; }
+.multitask-bar { padding: 10px 16px; border-bottom: 1px solid var(--border); }
+.multitask-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.multitask-bar small { color: var(--muted); }
+body[data-multitask="true"] :is(#trainingButton, #automationButton, #cleanButton, #auditButton, #cleanupDuplicates, #reuseAnnotationButton, #efficiencyMode) { display: none !important; }
 .managed-path { overflow-wrap: anywhere; }
 .managed-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .managed-project .managed-actions { flex-shrink: 0; }

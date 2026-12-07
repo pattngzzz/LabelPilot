@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 
 from .ocr import validate_ocr_shape
-from .paddleocr_models import DEFAULT_MODELS, MODEL_ROLES, model_files, model_signature
+from .paddleocr_models import DEFAULT_MODELS, MODEL_ROLES, model_files, model_path, model_signature
 from .store import Problem, atomic_json, digest
 
 
@@ -106,7 +106,8 @@ class PaddleOCRRuntime:
             selected = value.get(key)
             if validate_models and selected is not None and selected != "":
                 try:
-                    models[role] = str(model_files(selected)[0].parent)
+                    model_files(selected)
+                    models[role] = str(model_path(selected))
                 except (ValueError, OSError) as exc:
                     raise Problem(f"本地 OCR {role} 模型配置无效：{exc}", 503) from exc
         return python.resolve(), cache.resolve(), model_directory.resolve(), device, models
@@ -170,7 +171,8 @@ class PaddleOCRRuntime:
                     updated.pop(key.replace("_dir", "_name"), None)
                 else:
                     try:
-                        updated[key] = str(model_files(selected)[0].parent)
+                        model_files(selected)
+                        updated[key] = str(model_path(selected))
                     except (ValueError, OSError) as exc:
                         raise Problem(str(exc), 422) from exc
             models = {role: updated[key] for role, key in MODEL_ROLES.items() if updated.get(key)}
@@ -249,18 +251,20 @@ class PaddleOCRRuntime:
             version = hashlib.sha256(json.dumps(spec["sha256"], sort_keys=True).encode()).hexdigest()
             destination = cache / "custom_models" / f"{role}_{version}"
             destination.mkdir(parents=True, exist_ok=True)
-            for source in model_files(spec["directory"]):
-                target = destination / source.name
-                if not target.is_file() or digest(target) != spec["sha256"][source.name]:
+            for filename, source_name in spec["files"].items():
+                source = Path(spec["directory"]) / source_name
+                target = destination / filename
+                if not target.is_file() or digest(target) != spec["sha256"][filename]:
                     temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.part")
                     try:
                         shutil.copy2(source, temporary)
-                        if digest(temporary) != spec["sha256"][source.name]:
+                        if digest(temporary) != spec["sha256"][filename]:
                             raise Problem("复制期间 OCR 权重发生变化，请重试", 409)
                         temporary.replace(target)
                     finally:
                         temporary.unlink(missing_ok=True)
-            staged[role] = {**spec, "directory": str(destination), "source_directory": spec["directory"]}
+            staged[role] = {**spec, "directory": str(destination), "source_directory": spec["directory"],
+                            "source_path": spec["path"]}
         if self._signature(python, cache, model_directory, device, models) != signature:
             raise Problem("准备期间 OCR 权重发生变化，请重试", 409)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)

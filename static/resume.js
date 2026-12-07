@@ -25,6 +25,7 @@ const workspaceResume = (() => {
     const area = viewport();
     storage(positionKey(state.project.id), {item:state.current.item.id, filters:filters(), offset:state.offset,
       selected:state.selected, version:state.current.version, scale:state.scale,
+      active_task:multiTaskUi.enabled() ? multiTaskUi.active() : undefined,
       center:[(area.width / 2 - state.panX) / state.scale, (area.height / 2 - state.panY) / state.scale]});
   }
 
@@ -56,6 +57,8 @@ const workspaceResume = (() => {
         && current.source_fingerprint === draft.source_fingerprint) {
       checkpoint();
       current.document = draft.document;
+      multiTaskUi.hydrate(current, draft.document.active_task);
+      if (multiTaskUi.enabled()) taskUi.projectChanged();
       changed();
       show("已恢复这个窗口的本机草稿");
     } else if (draft) {
@@ -110,15 +113,16 @@ const workspaceResume = (() => {
         || efficiency.blocksReview() || document.querySelector("dialog[open]")) { schedule(); return; }
     const current = state.current, revision = edit;
     const key = draftKey(state.project.id, current.item.id);
-    const payload = {expected_version:current.version, status:"draft", document:copy(current.document),
+    const payload = {...multiTaskUi.payload(),expected_version:current.version, status:"draft", document:copy(current.document),
       image_sha256:current.image_sha256, source_fingerprint:current.source_fingerprint};
     show("正在自动保存草稿…");
     saving = api(itemUrl(), "PUT", payload).then(response => {
       if (state.current !== current) return;
       if (revision === edit) {
         Object.assign(current, response);
+        multiTaskUi.hydrate(current);
         setDirty(false);
-        setStatus(response.status);
+        setStatus(multiTaskUi.status());
         storage(key, null, sessionStorage);
         if (!state.busy) refreshList().catch(() => {});
       } else {

@@ -2,9 +2,16 @@ param([int]$Port = 8765, [switch]$NoBrowser)
 $ErrorActionPreference = 'Stop'
 $python = $env:LABELPILOT_PYTHON
 if (-not $python) {
-    $python = 'D:\Miniconda3\envs\key_action_py311\python.exe'
+    $runtimeConfig = Join-Path $PSScriptRoot 'data\python-runtime.json'
+    if (Test-Path -LiteralPath $runtimeConfig) {
+        $python = (Get-Content -LiteralPath $runtimeConfig -Raw | ConvertFrom-Json).python_executable
+        if ($python -and -not (Test-Path -LiteralPath $python)) { throw "Configured Python is unavailable: $python. Run install.cmd or set LABELPILOT_PYTHON." }
+    }
+}
+if (-not $python) {
+    $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $python)) {
-        $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+        $python = 'D:\Miniconda3\envs\key_action_py311\python.exe'
     }
 }
 if (-not (Test-Path -LiteralPath $python)) { $python = (Get-Command python -ErrorAction Stop).Source }

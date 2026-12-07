@@ -1,14 +1,15 @@
-import copy
 import hashlib
 import io
 import math
 import random
 
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps, __version__ as pillow_version
+from PIL import Image, ImageEnhance, ImageFilter, __version__ as pillow_version
 
 from .store import Problem
-from .tasks import is_rotated_box
-from .augmentation_geometry import AugmentationSources, GEOMETRIC_PRESETS, geometry_document, geometry_plan, render_geometry, source_signature
+from .tasks import SHAPE_TYPES, is_rotated_box
+from .augmentation_geometry import (AugmentationSources, GEOMETRIC_PRESETS, geometry_document, geometry_plan,
+                                    orthogonal_document, orthogonal_geometry, render_geometry, source_signature,
+                                    task_documents)
 
 
 MAX_COPIES = 3
@@ -64,25 +65,35 @@ OCR_PRESETS = {
     },
 }
 ALL_PRESETS = {**PRESETS, **OCR_PRESETS}
+TEXT_TASKS = ("ocr", "multitask")
+TEXT_PRESETS = {**OCR_PRESETS, **{key: PRESETS[key] for key in ("horizontal", "rotation", *GEOMETRIC_PRESETS)}}
 
 
 def task_presets(task_type):
-    if task_type == "ocr":
-        return OCR_PRESETS
-    if task_type in ("detect", "segment"):
+    if task_type in TEXT_TASKS:
+        return TEXT_PRESETS
+    if task_type in SHAPE_TYPES:
         return PRESETS
-    raise Problem("当前导出增强仅适用于目标检测、实例分割和 OCR", 422)
+    raise Problem("当前任务不支持数据增强", 422)
 
 
 def augmentation_presets(task_type="detect"):
     available = task_presets(task_type)
     presets = [{"id": name, "name": preset["name"], "description": preset["description"], "preset_count": 1}
                for name, preset in available.items()]
-    description = ("OCR 轻量、光照变化、轻度画质扰动三种方案分别从原图生成，不连续叠加；不镜像、不旋转、不裁切，PNG 输出。"
-                   "细小文字请抽查增强后是否仍然清晰，无法保证所有原图增强后均适合训练。" if task_type == "ocr" else
-                   "原有五种方案及马赛克、拼接、折角遮挡共八种方案分别生成，不连续叠加。"
-                   "多图仅使用已审核训练图，折角按可见区域更新标签。含镜像、旋转、缩小和遮挡，请抽查小目标。")
-    presets.append({"id": "all", "name": "全部 OCR 方案（分别生成）" if task_type == "ocr" else "全部方案（分别生成）",
+    description = ("轻量、光照、画质、翻转、旋转、马赛克、拼接、折角分别生成，不连续叠加。"
+                   "合成仅使用已审核训练图。折角同步更新标注。")
+    if task_type in TEXT_TASKS:
+        text_notes = {
+            "horizontal": "水平镜像整图并同步文字框。OCR 识别裁剪恢复原图阅读方向。",
+            "rotation": "逆时针旋转 90°、180° 或 270° 并同步文字框。OCR 识别裁剪恢复原图阅读方向。",
+            "fold": "模拟不透明折角并同步标注。截断文字标为检测忽略，完全遮挡的文字移除。",
+        }
+        for entry in presets:
+            if entry["id"] in text_notes:
+                entry["description"] = text_notes[entry["id"]]
+        description += "使用三种 OCR 外观配方及五种几何方案。识别裁剪转回原方向，截断或过小的文字区域标为忽略。"
+    presets.append({"id": "all", "name": "全部八种方案（分别生成）",
                     "preset_count": len(available), "description": description})
     return {"presets": presets, "max_copies": MAX_COPIES}
 
@@ -96,7 +107,7 @@ def plan_augmentation(options, task_type="detect"):
     available = task_presets(task_type)
     preset = settings.get("preset")
     if not isinstance(preset, str) or preset not in {*available, "all"}:
-        raise Problem("请选择当前任务支持的数据增强方案；OCR 不支持镜像、直角旋转或检测增强方案", 422)
+        raise Problem("请选择当前任务支持的数据增强方案", 422)
     copies = settings.get("copies", 1)
     if isinstance(copies, bool) or not isinstance(copies, int) or not 1 <= copies <= MAX_COPIES:
         raise Problem(f"每张训练图片、每种方案额外生成数量必须为 1 到 {MAX_COPIES} 的整数", 422)
@@ -117,7 +128,17 @@ def plan_augmentation(options, task_type="detect"):
     return {"preset": preset, "presets": presets, "copies": copies, "variants_per_image": copies * len(presets),
             "seed": seed, "scope": "train_only",
             "keep_originals": True, "algorithm_version": 1, "engine": f"Pillow {pillow_version}",
-            "output": "PNG" if task_type == "ocr" else "JPEG", "alpha_background": "white"}
+            "output": "PNG" if task_type in TEXT_TASKS else "JPEG", "alpha_background": "white"}
+
+
+def variant_settings(augmentation, preset, task_type, format_name):
+    settings = {**augmentation, "preset": preset}
+    # Old OCR appearance recipes keep the same cache identity and provenance.
+    if preset not in OCR_PRESETS and task_type in ("ocr", "semantic"):
+        settings["task_type"] = task_type
+    if task_type in ("segment", "multitask") and preset == "fold" and format_name in ("coco", "labelme", "multitask"):
+        settings.update(task_type=task_type, mask_instances=True)
+    return settings
 
 
 def rotation_angles(source_id, source_sha256, settings):
@@ -158,34 +179,24 @@ def validate_augmented_sample(source, augmented, contents, settings, provenance,
             if image.size != size or image.getexif().get(274, 1) != 1:
                 reject("增强图片尺寸或方向与标注不一致")
             if settings["output"] == "PNG" and image.format != "PNG":
-                reject("OCR 增强图片必须为 PNG")
+                reject("增强图片必须为 PNG")
     except (OSError, ValueError) as error:
         raise Problem("增强图片无法完整解码，已中止导出", 422) from error
     if augmented.get("labelpilot", {}).get("image_sha256") != hashlib.sha256(contents).hexdigest():
         reject("增强图片指纹不匹配")
-    shapes = augmented.get("shapes")
-    if not isinstance(shapes, list) or len(shapes) != len(source["shapes"]):
-        reject("标注对象数量发生变化")
-    for index, (original, actual) in enumerate(zip(source["shapes"], shapes), 1):
-        if not isinstance(actual, dict):
-            reject(f"第 {index} 个对象格式无效")
-        expected = copy.deepcopy(original)
-        if horizontal:
-            expected["points"] = [[width - point[0], point[1]] for point in original["points"]]
-        if angle == 90:
-            expected["points"] = [[point[1], width - point[0]] for point in original["points"]]
-        elif angle == 180:
-            expected["points"] = [[width - point[0], height - point[1]] for point in original["points"]]
-        elif angle == 270:
-            expected["points"] = [[height - point[1], point[0]] for point in original["points"]]
-        if actual != expected:
-            reject(f"第 {index} 个对象的标签、坐标或属性不匹配")
-        allow_outside = is_rotated_box(original)
-        for point in actual["points"]:
-            if (any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in point)
-                    or not allow_outside and (not 0 <= point[0] <= size[0] or not 0 <= point[1] <= size[1])):
-                reject(f"第 {index} 个对象坐标无效或越界")
-    return len(shapes)
+    expected = orthogonal_document(source, horizontal, angle, settings.get("task_type"))
+    if augmented.get("tasks") != expected.get("tasks") or augmented.get("shapes") != expected.get("shapes"):
+        reject("标注对象数量或标签、坐标或属性不匹配")
+    count = 0
+    for task, layer in task_documents(expected, settings.get("task_type")).items():
+        for index, shape in enumerate(layer["shapes"], 1):
+            allow_outside = is_rotated_box(shape) or (task == "ocr" and len(shape["points"]) == 4 and "rotation" in shape)
+            for point in shape["points"]:
+                if (any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in point)
+                        or not allow_outside and (not 0 <= point[0] <= size[0] or not 0 <= point[1] <= size[1])):
+                    reject(f"第 {index} 个对象坐标无效或越界")
+        count += len(layer["shapes"])
+    return count
 
 
 def augmentation_image(path):
@@ -220,21 +231,9 @@ def restored_variant(document, source_id, source_sha256, settings, index, conten
         augmented, expected = geometric_provenance(sources, source_id, source_sha256, settings, index)
     else:
         expected = photometric_provenance(source_id, source_sha256, settings, index)
-        augmented = copy.deepcopy(document)
-        width, height = document["imageWidth"], document["imageHeight"]
         operations = expected["operations"]
-        angle = operations.get("rotation_degrees", 0)
-        for shape in augmented["shapes"]:
-            if operations["horizontal_flip"]:
-                shape["points"] = [[width - point[0], point[1]] for point in shape["points"]]
-            if angle == 90:
-                shape["points"] = [[point[1], width - point[0]] for point in shape["points"]]
-            elif angle == 180:
-                shape["points"] = [[width - point[0], height - point[1]] for point in shape["points"]]
-            elif angle == 270:
-                shape["points"] = [[height - point[1], point[0]] for point in shape["points"]]
-        if angle in (90, 270):
-            augmented["imageWidth"], augmented["imageHeight"] = height, width
+        augmented = orthogonal_document(document, operations["horizontal_flip"], operations.get("rotation_degrees", 0),
+                                        settings.get("task_type"))
     if provenance != expected:
         raise Problem("历史增强参数或来源已变化，不能复用", 409)
     augmented["checked"] = False
@@ -251,7 +250,6 @@ def augmented_variants(path, document, source_id, source_sha256, settings, sourc
         yield from geometric_variants(path, document, source_id, source_sha256, settings, sources, source_loader)
         return
     preset = ALL_PRESETS[settings["preset"]]
-    angles = rotation_angles(source_id, source_sha256, settings) if preset.get("rotation") else None
     original = path if isinstance(path, Image.Image) else augmentation_image(path)
     for index in range(1, settings["copies"] + 1):
         provenance = photometric_provenance(source_id, source_sha256, settings, index)
@@ -259,28 +257,12 @@ def augmented_variants(path, document, source_id, source_sha256, settings, sourc
         image = ImageEnhance.Brightness(original).enhance(operations["brightness"])
         image = ImageEnhance.Contrast(image).enhance(operations["contrast"])
         image = ImageEnhance.Color(image).enhance(operations["color"])
-        augmented = copy.deepcopy(document)
-        if operations["horizontal_flip"]:
-            image = ImageOps.mirror(image)
-            for shape in augmented["shapes"]:
-                shape["points"] = [[image.width - point[0], point[1]] for point in shape["points"]]
-        if angles:
-            angle = angles[index - 1]
-            operations["rotation_degrees"] = angle
-            width, height = image.size
-            if angle == 90:
-                image = image.transpose(Image.Transpose.ROTATE_90)
-                for shape in augmented["shapes"]:
-                    shape["points"] = [[point[1], width - point[0]] for point in shape["points"]]
-            elif angle == 180:
-                image = image.transpose(Image.Transpose.ROTATE_180)
-                for shape in augmented["shapes"]:
-                    shape["points"] = [[width - point[0], height - point[1]] for point in shape["points"]]
-            else:
-                image = image.transpose(Image.Transpose.ROTATE_270)
-                for shape in augmented["shapes"]:
-                    shape["points"] = [[height - point[1], point[0]] for point in shape["points"]]
-            augmented["imageWidth"], augmented["imageHeight"] = image.size
+        angle = operations.get("rotation_degrees", 0)
+        horizontal = operations["horizontal_flip"]
+        _, _, transpose = orthogonal_geometry(*image.size, horizontal, angle)
+        if transpose is not None:
+            image = image.transpose(transpose)
+        augmented = orthogonal_document(document, horizontal, angle, settings.get("task_type"))
         if operations["blur_radius"]:
             image = image.filter(ImageFilter.GaussianBlur(operations["blur_radius"]))
         if settings["output"] == "PNG" and "jpeg_quality" in preset:
@@ -320,7 +302,7 @@ def geometry_sources(document, source_id, source_sha256, sources):
 
 def geometric_provenance(sources, source_id, source_sha256, settings, variant):
     plan = geometry_plan(sources, source_id, source_sha256, settings, variant)
-    augmented, hidden = geometry_document(sources, plan)
+    augmented, hidden = geometry_document(sources, plan, settings.get("task_type"), settings.get("mask_instances", False))
     provenance = {"source_id": source_id, "source_sha256": source_sha256, "preset": settings["preset"],
                   "variant": variant, "algorithm_version": settings["algorithm_version"], "engine": settings["engine"],
                   "geometry_version": 1, "source_pool_sha256": source_signature(sources),
@@ -372,7 +354,8 @@ def validate_geometric_sample(source, augmented, contents, settings, provenance,
         if type(variant) is not int or not 1 <= variant <= settings["copies"]:
             raise ValueError("副本编号无效")
         expected, operations = geometric_provenance(sources, provenance["source_id"], provenance["source_sha256"], settings, variant)
-        if provenance != operations or augmented["shapes"] != expected["shapes"]:
+        if (provenance != operations or augmented["shapes"] != expected["shapes"]
+                or augmented.get("tasks") != expected.get("tasks")):
             raise ValueError("来源、几何变换、遮挡记录、标签或属性不匹配")
         size = (expected["imageWidth"], expected["imageHeight"])
         if (augmented.get("imageWidth"), augmented.get("imageHeight")) != size:
@@ -385,4 +368,4 @@ def validate_geometric_sample(source, augmented, contents, settings, provenance,
             raise ValueError("图片指纹不匹配")
     except (ValueError, KeyError, TypeError, OSError, StopIteration) as error:
         raise Problem(f"增强标注一致性校验失败：{error}；已中止导出", 422) from error
-    return len(expected["shapes"])
+    return sum(len(layer["shapes"]) for layer in task_documents(expected, settings.get("task_type")).values())

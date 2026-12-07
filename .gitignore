@@ -1,6 +1,7 @@
 data/
 exports/
 .venv/
+.venv-*/
 __pycache__/
 .pytest_cache/
 *.pyc

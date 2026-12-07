@@ -14,7 +14,7 @@ from PIL import Image
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .annotation_tools import inherit_next, interpolate_frames, prompt_box
+from .annotation_tools import edit_semantic_mask, inherit_next, interpolate_frames, prompt_box, semantic_from_instances
 from .augmentation import augmentation_presets
 from .automation import Automation
 from .blindsets import freeze_blindset, frozen_image_bytes, frozen_image_path, get_blindset, list_blindsets
@@ -26,8 +26,9 @@ from .export_jobs import ExportJobs
 from .export_previews import ExportPreviews
 from .inference import Inference, Jobs
 from . import model_files, native_picker, paddleocr_models
+from .hand_landmarker import default_hand_model
 from .sam3 import Sam3Assistant
-from .suggestions import AssistanceJobs, load_contours, predict_contours, save_contours
+from .suggestions import AssistanceJobs, detection_prompts, generate_both_contours, load_contours, predict_contours, save_contours
 from .store import IMAGE_SUFFIXES, Problem, Store
 from .tracking import track_frames
 from .training import TrainingJobs, has_training_dependencies
@@ -123,14 +124,15 @@ def create_app(home=None):
     @app.get("/", response_class=HTMLResponse)
     def index():
         version = hashlib.sha256(b"".join((ASSETS / name).read_bytes() for name in
-                                         ("index.html", "efficiency.js", "resume.js", "automation.js", "task-tools.js", "ocr.js",
+                                         ("index.html", "efficiency.js", "resume.js", "automation.js", "task-tools.js", "multitask.js", "ocr.js",
                                           "app.js", "projects.js", "sam3.js", "style.css", "realityloop.png"))).hexdigest()[:16]
         return (ASSETS / "index.html").read_text(encoding="utf-8").replace(
             "__SESSION_TOKEN__", app.state.token).replace("__ASSET_VERSION__", version)
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "app": "LabelPilot", "projects": len(store.projects)}
+        return {"status": "ok", "app": "LabelPilot", "projects": len(store.projects),
+                "multitask_integration": 2, "multitask_layer_export": 1}
 
     @app.get("/api/system")
     def system():
@@ -209,6 +211,9 @@ def create_app(home=None):
     def register(payload: dict):
         if not isinstance(payload.get("image_root"), str) or not payload["image_root"].strip():
             raise Problem("请填写图片目录", 422)
+        if payload.get("source_format") == "labprism":
+            from .labprism import import_project
+            return import_project(store, payload)
         return store.register(payload)
 
     @app.post("/api/images/browse")
@@ -241,14 +246,12 @@ def create_app(home=None):
 
     @app.post("/api/projects/{project_id}/model")
     def model(project_id: str, payload: dict):
-        if not isinstance(payload.get("path"), str) or not payload["path"].strip():
-            raise Problem("请填写权重路径", 422)
         with jobs.lock:
             active = any(job["project"] == project_id and job["status"] in ("queued", "running") for job in jobs.records.values())
             if active or not inference.lock.acquire(blocking=False):
                 raise Problem("模型任务运行期间不能切换权重，请等待或取消任务", 409)
             try:
-                return store.update_model(project_id, payload["path"])
+                return store.update_model(project_id, payload["path"], payload.get("active_task"))
             finally:
                 inference.lock.release()
 
@@ -257,7 +260,7 @@ def create_app(home=None):
         project = store.project(project_id)
         path = payload.get("path")
         if payload.get("kind") == "ocr":
-            if project.task_type != "ocr":
+            if project.task_type != "ocr" and not (project.task_type == "multitask" and payload.get("active_task") == "ocr"):
                 raise Problem("OCR 模型仅用于 OCR 项目", 422)
             if path is None:
                 status = inference.ocr_runtime.status()
@@ -268,18 +271,36 @@ def create_app(home=None):
                 directory = paddleocr_models.model_directory(path)
             except (ValueError, OSError) as exc:
                 raise Problem(str(exc), 422) from exc
-            return model_files.browse(str(directory), names=paddleocr_models.INFERENCE_FILES)
+            return model_files.browse(str(directory), suffixes=paddleocr_models.INFERENCE_SUFFIXES)
+        view = model_task_project(project, payload)
+        suffixes = (".pt", ".task") if view.task_type == "hand_pose" else (".pt",)
         if path is None:
-            configured = Path(project.config.get("model_path") or home)
-            path = str(configured.parent if configured.suffix.lower() == ".pt" else configured)
+            fallback = default_hand_model(home).parent if view.task_type == "hand_pose" else home
+            configured = Path(view.config.get("model_path") or fallback)
+            path = str(configured.parent if configured.suffix.lower() in suffixes else configured)
             if not Path(path).is_dir():
                 path = str(Path.home())
-        return model_files.browse(path)
+        return model_files.browse(path, suffixes)
+
+    def model_task_project(project, payload):
+        if project.task_type == "multitask" and payload.get("active_task"):
+            from .multitask import task_project
+            return task_project(project, payload["active_task"])
+        return project
+
+    @app.post("/api/projects/{project_id}/model/select")
+    def select_hand_model(project_id: str, payload: dict):
+        view = model_task_project(store.project(project_id), payload)
+        if view.task_type != "hand_pose":
+            raise Problem("请选择手部姿态任务", 422)
+        path = payload.get("path") or view.config.get("model_path") or str(default_hand_model(home))
+        return native_picker.select_images("hand_model", path)
 
     @app.post("/api/projects/{project_id}/model/search")
     def search_models(project_id: str, payload: dict):
-        store.project(project_id)
-        return model_files.search(payload.get("path"))
+        view = model_task_project(store.project(project_id), payload)
+        suffixes = (".pt", ".task") if view.task_type == "hand_pose" else (".pt",)
+        return model_files.search(payload.get("path"), suffixes)
 
     @app.post("/api/projects/{project_id}/labels")
     def add_label(project_id: str, payload: dict):
@@ -327,13 +348,21 @@ def create_app(home=None):
     def save(project_id: str, item_id: str, payload: dict):
         return store.save(project_id, item_id, payload)
 
+    @app.post("/api/projects/{project_id}/items/{item_id}/mask-edit")
+    def mask_edit(project_id: str, item_id: str, payload: dict):
+        return edit_semantic_mask(store, project_id, item_id, payload)
+
+    @app.post("/api/projects/{project_id}/items/{item_id}/semantic-from-instances")
+    def derive_semantic(project_id: str, item_id: str, payload: dict):
+        return semantic_from_instances(store, project_id, item_id, payload)
+
     @app.get("/api/projects/{project_id}/items/{item_id}/history")
     def history(project_id: str, item_id: str):
         return store.history(project_id, item_id)
 
     @app.post("/api/projects/{project_id}/items/{item_id}/restore")
     def restore(project_id: str, item_id: str, payload: dict):
-        return store.restore(project_id, item_id, payload.get("revision"), payload.get("expected_version"))
+        return store.restore(project_id, item_id, payload.get("revision"), payload.get("expected_version"), payload.get("active_task"))
 
     @app.get("/api/projects/{project_id}/items/{item_id}/image")
     def image(project_id: str, item_id: str, thumbnail: bool = False):
@@ -357,7 +386,10 @@ def create_app(home=None):
     @app.post("/api/projects/{project_id}/items/{item_id}/sam3")
     def sam3_predict(project_id: str, item_id: str, payload: dict):
         project = store.project(project_id)
-        if project.task_type not in ("detect", "segment"):
+        if project.task_type == "multitask":
+            from .multitask import task_project
+            project = task_project(project, payload.get("active_task"))
+        if project.task_type not in ("detect", "segment", "semantic"):
             raise Problem("SAM3 辅助用于目标检测和实例分割项目", 422)
         label = payload.get("label")
         if not isinstance(label, str) or label not in project.names:
@@ -367,23 +399,36 @@ def create_app(home=None):
         if not image_path.is_relative_to(project.root):
             raise Problem("图片路径不在项目目录中", 403)
         width, height, image_digest = store.image_info(project, item, verify_image=True)
+        before = store.detail(project_id, item_id)
         result = sam3.predict(image_path, payload)
         if (result.get("width"), result.get("height")) != (width, height):
             raise Problem("SAM3 返回尺寸与原图不一致，已拒绝候选以避免坐标偏移", 422)
         if store.image_info(project, item)[2] != image_digest:
             raise Problem("SAM3 推理期间原图发生改变，已拒绝候选", 409)
+        after = store.detail(project_id, item_id)
+        if (before["version"], before["source_fingerprint"]) != (after["version"], after["source_fingerprint"]):
+            raise Problem("SAM3 推理期间标注发生变化，已拒绝候选", 409)
         result["label"] = label
+        result["active_task"] = payload.get("active_task")
         return result
 
     @app.get("/api/projects/{project_id}/items/{item_id}/contours")
-    def item_contours(project_id: str, item_id: str):
-        return load_contours(store, project_id, item_id)
+    def item_contours(project_id: str, item_id: str, active_task: str = None, joint_only: bool = False):
+        return load_contours(store, project_id, item_id, active_task=active_task, joint_only=joint_only)
+
+    @app.get("/api/projects/{project_id}/items/{item_id}/contour-prompts")
+    def item_contour_prompts(project_id: str, item_id: str, active_task: str):
+        return detection_prompts(store, project_id, item_id, active_task)
 
     @app.post("/api/projects/{project_id}/items/{item_id}/contours")
     def generate_contours(project_id: str, item_id: str, payload: dict):
         result = predict_contours(store, sam3, project_id, item_id, payload)
         save_contours(store, project_id, item_id, result)
         return result
+
+    @app.post("/api/projects/{project_id}/items/{item_id}/contours/both")
+    def generate_segmentation_contours(project_id: str, item_id: str, payload: dict):
+        return generate_both_contours(store, sam3, project_id, item_id, payload)
 
     @app.post("/api/projects/{project_id}/contours/jobs", status_code=202)
     def start_contours(project_id: str, payload: dict):

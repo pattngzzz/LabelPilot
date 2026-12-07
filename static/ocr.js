@@ -156,7 +156,7 @@ const ocrUi = (() => {
         `<label>${title}模型<input id="ocr${id}Model" placeholder="默认 ${fallback}；可粘贴文件或文件夹地址" aria-label="${title}模型路径"></label>` +
         `<div class="button-row"><button class="button" data-ocr-model-role="${role}" data-ocr-model-mode="folder">选择文件夹…</button>` +
         `<button class="button" data-ocr-model-role="${role}" data-ocr-model-mode="file">选择模型文件…</button></div>`).join("") +
-      '<p class="muted">与 YOLO 共用本机文件浏览器，也可直接粘贴模型文件或文件夹地址（支持带引号的路径）。选择 PaddleOCR 推理目录，或其中的 inference.json / .pdmodel / .pdiparams / .yml；不支持 YOLO .pt 或训练 .pdparams。留空使用默认模型。</p>' +
+      '<p class="muted">与 YOLO 共用本机文件浏览器，也可粘贴带引号的文件 / 文件夹地址。支持自定义名称的 .pdiparams、.json、.pdmodel、.yml / .yaml，自动匹配同目录配套文件；多个模型请选具体文件，配套文件优先使用相同前缀。不支持 YOLO .pt 或训练 .pdparams。留空使用默认模型。</p>' +
       '<div class="button-row"><button id="ocrSaveModels" class="button primary" disabled>保存 OCR 模型配置</button><button id="ocrDefaultModels" class="button">恢复默认模型</button><button id="ocrRevertModels" class="button">撤销选择</button></div>' +
       '<p id="ocrModelMessage" class="muted" role="status"></p><p class="muted">配置由本工具所有 OCR 项目共享，仅影响后续预标注，不修改已有人工标注。保存只校验文件；实际加载兼容性以首次预标注结果为准。</p>';
     element("ocrRuntimeStatus").after(models);

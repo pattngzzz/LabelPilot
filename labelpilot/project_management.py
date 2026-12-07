@@ -119,7 +119,7 @@ class ProjectManagement:
                 connection.execute("BEGIN IMMEDIATE")
                 for row in connection.execute("SELECT * FROM annotations WHERE project=?", (project_id,)).fetchall():
                     self.sync_reviewed(connection, config, row["item"], dict(row))
-                for table in ("annotations", "revisions", "similarity_selection", "contour_suggestions",
+                for table in ("annotations", "revisions", "similarity_selection", "contour_suggestions", "task_contour_suggestions",
                               "annotation_audits", "intake_receipts", "review_routes"):
                     connection.execute(f"DELETE FROM {table} WHERE project=?", (project_id,))
                 connection.execute("UPDATE project_lifecycle SET state='deleted', updated=? WHERE project=?", (now(), project_id))
@@ -134,7 +134,7 @@ class ProjectManagement:
 
     def sync_reviewed(self, connection, config, item_id, result):
         connection.execute("DELETE FROM annotation_library WHERE project=? AND item=?", (config["id"], item_id))
-        if result["status"] != "reviewed":
+        if result["status"] != "reviewed" or config.get("task_type") == "multitask":
             return
         try:
             document = json.loads(result["document"]) if isinstance(result["document"], str) else result["document"]
@@ -166,6 +166,8 @@ class ProjectManagement:
         project = self.store.project(project_id)
         configs = {config["id"]: config for config in self.store.configs}
         result = {"candidates": [], "incompatible": []}
+        if project.task_type == "multitask":
+            return result
         if (current["status"] != "unstarted" or current["version"] != 0 or current["item"].get("source")
                 or current["document"].get("shapes")):
             return result

@@ -3,7 +3,7 @@
 const element = id => document.getElementById(id);
 const copy = value => structuredClone(value);
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, character => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[character]));
-const statusNames = {unstarted:"未开始",imported:"人工标注 · 待审核",predicted:"模型待审核",draft:"编辑中",reviewed:"已审核",skipped:"已跳过",error:"读取异常"};
+const statusNames = {unstarted:"未开始",imported:"导入标注 · 待审核",predicted:"模型待审核",draft:"编辑中",reviewed:"已审核",skipped:"已跳过",error:"读取异常"};
 const reviewModes = new Set(["review", "review_empty", "review_difficult", "review_low"]);
 const state = {projects:[],project:null,items:[],filtered:0,offset:0,pageSize:60,current:null,image:null,selected:-1,
   activeClass:0,tool:"select",dirty:false,busy:false,undo:[],redo:[],scale:1,panX:0,panY:0,drag:null,
@@ -67,20 +67,21 @@ function filters() { return {query:element("searchInput").value.trim(),batch:ele
 function managedQueue(status=filters().status) { return reviewModes.has(status) || ["audit","curated","triage","spot_review"].includes(status); }
 function setBusy(value, message="") {
   state.busy = value;
-  for (const id of ["predictButton","singlePredict","batchPredict","saveModel","saveButton","reviewButton","skipButton","previousImage","nextImage","projectSelect","deleteShape","shapeClass","shapeDescription","shapeDifficult","newLabelInput","addLabelButton"]) element(id).disabled = value;
+  for (const id of ["predictButton","singlePredict","batchPredict","batchPredictShortcut","saveModel","saveButton","reviewButton","skipButton","previousImage","nextImage","projectSelect","deleteShape","shapeClass","shapeDescription","shapeDifficult","newLabelInput","addLabelButton"]) element(id).disabled = value;
   element("exportLabelsButton").disabled = value || !state.project?.classes.length;
   element("importLabelsButton").disabled = value || !state.project || element("addLabelButton").disabled;
   updateLabelDeleteButtons();
   element("connectionStatus").textContent = value ? message || "正在处理…" : "本地工作区 · 仅本机可访问";
   efficiency.render();
   taskUi.render();
+  sam3Ui.renderPromptBar();
   updateCrosshair();
 }
 
 function setDirty(value=true) {
   state.dirty = value;
   element("dirtyBadge").hidden = !value;
-  if (value && state.current) { setStatus("draft"); workspaceResume.edited(); }
+  if (value && state.current) { taskUi.clearInstanceSemantic(); setStatus("draft"); workspaceResume.edited(); }
 }
 
 function setStatus(status) {
@@ -117,6 +118,7 @@ async function selectProject(projectId) {
   if (state.busy) return;
   if (!await ensureSaved()) { element("projectSelect").value = state.project.id; return; }
   state.project = state.projects.find(project => project.id === projectId);
+  multiTaskUi.reset();
   delete element("imageList").dataset.project;
   state.current = null;
   state.image = null;
@@ -156,6 +158,7 @@ function clearProject() {
   ++state.listSequence;
   Object.assign(state, {project:null, current:null, image:null, items:[], selected:-1, undo:[], redo:[], dirty:false,
     drag:null, rectangle:null, polygon:[], pendingShape:null, prediction:null, filtered:0, offset:0});
+  multiTaskUi.reset();
   efficiency.resetProject();
   for (const id of ["imageList", "classList", "shapeClass"]) element(id).replaceChildren();
   for (const id of ["filteredCount", "totalCount", "predictedCount", "reviewedCount"]) element(id).textContent = "0";
@@ -249,6 +252,7 @@ function finishReviewQueue() {
   element("sourceNote").textContent = "";
   setStatus("");
   showCanvasMessage(message, "切换批次或审核筛选继续");
+  taskUi.itemChanged();
   renderObjects();
   efficiency.itemChanged();
 }
@@ -270,6 +274,7 @@ async function loadItem(itemId, remembered=null) {
     const image = await workspaceResume.imageFor(current);
     if (sequence !== state.loadSequence) return;
     state.current = current;
+    multiTaskUi.hydrate(current, remembered?.active_task || multiTaskUi.active());
     state.image = image;
     state.selected = -1;
     state.undo = [];
@@ -279,16 +284,20 @@ async function loadItem(itemId, remembered=null) {
     state.polygon = [];
     taskUi.itemChanged();
     setDirty(false);
-    setStatus(current.status);
+    setStatus(multiTaskUi.status());
     element("imageTitle").textContent = current.item.photo_id;
     element("imageMeta").textContent = `${current.width} × ${current.height} · ${current.item.batch}`;
-    element("sourceNote").textContent = current.item.note || (current.item.source_kind === "human" ? "已载入原生人工标注；属性保留，尚未独立审核" : current.item.source_kind === "model" ? "已载入历史模型预标注；必须人工审核" : "原图只读 · 新标注独立保存");
+    element("sourceNote").textContent = current.item.note || (multiTaskUi.enabled() && current.document.labprism ? "原项目导入 · 保留源审核 / 模型候选记录，当前任务仍需复核" : current.item.source_kind === "human" ? "已载入原生人工标注；属性保留，尚未独立审核" : current.item.source_kind === "model" ? "已载入历史模型预标注；必须人工审核" : "原图只读 · 新标注独立保存");
     element("sourceNote").title = current.item.relative;
     showCanvasMessage("");
     renderQueue();
     renderObjects();
     fitImage();
     efficiency.itemChanged();
+    if (remembered?.item === current.item.id) {
+      // Let initial layout resize observers finish before restoring a saved zoom.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }
     workspaceResume.loaded(remembered);
     await projectManagement.loaded();
   } catch (error) {
@@ -308,10 +317,15 @@ async function saveCurrent(status="draft") {
     confirmedEmpty = confirmEmpty();
     if (!confirmedEmpty) return false;
   }
+  let confirmedSourceCoverage = false;
+  if (status === "reviewed" && state.current.document.labprism?.review_requires_completion && !state.current.document.labelpilot?.source_coverage_confirmed) {
+    confirmedSourceCoverage = window.confirm("原标注包含忽略区域或仅覆盖部分对象。请确认你已核对并补齐当前任务的目标；否则保存草稿继续复核，不要当作完整训练标注。确认已完成？");
+    if (!confirmedSourceCoverage) return false;
+  }
   setBusy(true,"正在安全保存…");
   try {
-    const payload = {document:state.current.document,expected_version:state.current.version,
-      status,confirmed_empty:confirmedEmpty,image_sha256:state.current.image_sha256,source_fingerprint:state.current.source_fingerprint};
+    const payload = {...multiTaskUi.payload(),document:state.current.document,expected_version:state.current.version,
+      status,confirmed_empty:confirmedEmpty,confirmed_source_coverage:confirmedSourceCoverage,image_sha256:state.current.image_sha256,source_fingerprint:state.current.source_fingerprint};
     let response;
     try {
       response = await api(itemUrl(), "PUT", payload);
@@ -321,9 +335,11 @@ async function saveCurrent(status="draft") {
       response = await api(itemUrl(), "PUT", {...payload, confirmed_empty:true});
     }
     Object.assign(state.current,response);
+    multiTaskUi.hydrate(state.current);
     setDirty(false);
     workspaceResume.savedManually();
-    setStatus(response.status);
+    setStatus(multiTaskUi.status());
+    renderObjects();
     projectManagement.updateSourceNote();
     draw();
     toast(status === "reviewed" ? "已人工确认并保存" : status === "skipped" ? "已跳过；标注仍保留" : "草稿已保存，原始标注未改动");
@@ -343,6 +359,7 @@ async function navigateImage(direction, reviewed=false) {
   const currentIndex = previousIds.indexOf(state.current.item.id);
   const nextId = previousIds[currentIndex + direction];
   if (reviewed && !await saveCurrent("reviewed")) return;
+  if (reviewed && await multiTaskUi.nextPending()) return;
   if (!reviewed && state.dirty && !await saveCurrent("draft")) return;
   if (reviewed && managedQueue()) {
     const stillNext = state.items.find(item => item.id === nextId);
@@ -372,7 +389,7 @@ function checkpoint(before) {
   if (state.undo.length > 100) state.undo.shift();
   state.redo = [];
 }
-function changed() { setDirty(); renderObjects(); draw(); }
+function changed() { setDirty(); renderObjects(); sam3Ui.renderPromptBar(); draw(); }
 function undo(redo=false) {
   if (!state.current || state.busy) return;
   const source = redo ? state.redo : state.undo;
@@ -406,13 +423,14 @@ async function deleteLabel(name) {
   if (state.project.classes.length <= 1) return toast("项目至少需要保留一个标签", true);
   if (state.pendingShape || state.rectangle || state.polygon.length) return toast("请先完成或取消当前绘制，再删除标签", true);
   const documents = [state.current?.document, ...state.undo, ...state.redo, state.prediction];
-  if (documents.some(document => document?.shapes?.some(shape => shape.label === name))) {
-    return toast('标签 ' + name + ' 仍被当前标注、撤销记录或预标注引用，不能删除', true);
+  if (documents.some(document => [document, ...Object.values(document?.tasks || {}).map(layer => layer.document)]
+      .some(layer => layer?.shapes?.some(shape => shape.label === name)))) {
+    return toast('标签 ' + name + ' 仍被当前标注、撤销记录或预标注引用，不能删除；若对象已移除，请保存后重新打开图片再试', true);
   }
   const projectId = state.project.id;
   const expectedClasses = state.project.classes.map(item => item.name);
   const activeName = expectedClasses[state.activeClass];
-  if (!confirm('确认删除标签「' + name + '」？\n只允许删除未使用标签，不会删除任何标注框或历史记录。\n其后类别 ID 会前移，后续训练请重新完整导出，不要与旧数据混用。\n旧模型若类别表不匹配，会阻止预标注，需要使用匹配的模型。')) return;
+  if (!confirm('确认删除标签「' + name + '」？\n当前标注和源标注未使用时可以删除；仅历史版本引用不阻止删除，历史记录完整保留。\n恢复含该标签的旧版前，需要先重新添加同名标签。\n其后类别 ID 会前移，后续训练请重新完整导出，不要与旧数据混用。\n旧模型若类别表不匹配，会阻止预标注，需要使用匹配的模型。')) return;
   setBusy(true, "正在检查标签引用并删除…");
   try {
     const project = await api('/api/projects/' + projectId + '/labels/delete', "POST", {name, expected_classes:expectedClasses});
@@ -513,16 +531,18 @@ async function addCustomLabel() {
 
 function renderObjects() {
   const shapes = state.current?.document.shapes || [];
-  element("objectCount").textContent = shapes.length;
+  const objects = shapes.map((shape, index) => ({shape, index})).filter(({shape}) => !shape.erase);
+  element("objectCount").textContent = objects.length;
   const unit = taskUi.type() === "hand_pose" ? "只手" : taskUi.type() === "semantic" ? "个图层" : "个对象";
-  element("annotationSummary").textContent = shapes.length ? `${shapes.length} ${unit}` : "暂无标注";
-  element("objectList").innerHTML = shapes.map((shape,index) => {
+  element("annotationSummary").textContent = objects.length ? `${objects.length} ${unit}` : "暂无标注";
+  element("objectList").innerHTML = objects.map(({shape,index}, rank) => {
     const info = classInfo(shape.label);
-    const label = shape.erase ? "擦除区域" : taskUi.type() === "ocr" ? shape.text_raw || "（未转写 / 不可读）" : info.name;
+    const label = taskUi.type() === "ocr" ? shape.text_raw || "（未转写 / 不可读）" : info.name;
     const detail = shape.shape_type === "hand" ? `${shape.keypoints.filter(point => point[2]).length} / 21`
-      : shape.score == null ? "人工" : `${Math.round(shape.score*100)}%`;
-    return `<button class="object-row ${state.selected === index ? "selected" : ""}" data-shape="${index}" title="${escapeHtml(label)}"><span class="object-index">${index + 1}</span><i class="class-swatch" style="background:${info.color}"></i><span class="object-name">${escapeHtml(label)}</span><small>${detail}</small></button>`;
+      : multiTaskUi.enabled() && shape.attributes?.source ? "源标注" : shape.score == null ? "人工" : `${Math.round(shape.score*100)}%`;
+    return `<button class="object-row ${state.selected === index ? "selected" : ""}" data-shape="${index}" title="${escapeHtml(label)}"><span class="object-index">${rank + 1}</span><i class="class-swatch" style="background:${info.color}"></i><span class="object-name">${escapeHtml(label)}</span><small>${detail}</small></button>`;
   }).join("") || `<p class="empty-list">${taskUi.instructions[taskUi.type()]}</p>`;
+  if (shapes[state.selected]?.erase) state.selected = -1;
   const selected = shapes[state.selected];
   element("shapeProperties").hidden = !selected;
   if (selected) {
@@ -537,6 +557,7 @@ function renderObjects() {
 }
 
 function selectShape(index) {
+  if (state.current?.document.shapes[index]?.erase) index = -1;
   if (state.selected !== index) taskUi.selectionChanged();
   state.selected = index;
   const shape = state.current?.document.shapes[index];
@@ -788,15 +809,19 @@ function draw() {
   context.drawImage(state.image,state.panX,state.panY,state.current.width*state.scale,state.current.height*state.scale);
   context.restore();
   taskUi.drawRegions();
+  taskUi.drawInstanceSemantic();
   const task = taskUi.type();
   state.current.document.shapes.forEach((shape,index) => {
+    if (shape.erase) return;
     const info = classInfo(shape.label);
     const selected = index === state.selected;
-    if (task === "semantic" && !selected) return;
+    if (task === "semantic" && shape.shape_type !== "rectangle" && (!selected || state.tool !== "select")) return;
     if (shape.shape_type === "hand") taskUi.drawHand(shape.keypoints, info.color, selected);
     if (shape.shape_type !== "hand" || selected) {
       pathPoints(shapePoints(shape));
-      if (task === "segment") {
+      if (task === "segment" && shape.shape_type === "mask") {
+        taskUi.drawMaskPreview(shape, info.color);
+      } else if (task === "segment") {
         context.save();
         context.globalAlpha = taskUi.opacity();
         context.fillStyle = info.color;
@@ -812,7 +837,7 @@ function draw() {
     const [left,top] = bounds(shape);
     if (state.showLabels || selected) {
       const position=screenPoint([left,top]);
-      const label=shape.erase ? "擦除区域" : (task === "ocr" ? (shape.text_raw || "不可读 / 未转写").slice(0, 64) : info.name)+(shape.score == null?"":` ${Math.round(shape.score*100)}%`);
+      const label=(task === "ocr" ? (shape.text_raw || "不可读 / 未转写").slice(0, 64) : info.name)+(shape.score == null?"":` ${Math.round(shape.score*100)}%`);
       context.font="10px 'Segoe UI','Microsoft YaHei',sans-serif";
       const textWidth=context.measureText(label).width+9;
       const textY=Math.max(0,position[1]-17);
@@ -825,6 +850,7 @@ function draw() {
       context.fillRect(position[0]-3,position[1]-3,6,6); context.strokeRect(position[0]-3,position[1]-3,6,6);
     }
   });
+  if (taskUi.isMaskTask()) sam3Ui.drawDetectionPrompts();
   if (state.rectangle || state.pendingShape) {
     const rectangle = state.rectangle;
     const color = state.project.classes[state.activeClass].color;
@@ -846,8 +872,15 @@ function draw() {
   if (state.sam3PreviewIndex >= 0 && state.sam3Candidates[state.sam3PreviewIndex]) {
     const candidate = state.sam3Candidates[state.sam3PreviewIndex];
     const color = classInfo(candidate.label || state.project.classes[state.activeClass]?.name).color;
-    pathPoints(candidate.points);
-    context.save(); context.globalAlpha=.2; context.fillStyle=color; context.fill(); context.globalAlpha=1;
+    if (candidate.shape_type === "mask") {
+      taskUi.drawMaskPreview(candidate, color);
+      pathPoints(rectanglePoints(...candidate.box));
+      context.save();
+    } else {
+      pathPoints(candidate.points);
+      context.save();
+      context.globalAlpha=.2; context.fillStyle=color; context.fill(); context.globalAlpha=1;
+    }
     context.strokeStyle=color; context.lineWidth=2; context.setLineDash([6,4]); context.stroke(); context.restore();
   }
   efficiency.drawExtras();
@@ -931,7 +964,7 @@ canvas.addEventListener("pointerdown",event => {
     const handle=handles(selected).findIndex(position => Math.hypot(position[0]-point[0],position[1]-point[1])*state.scale<8);
     if(handle>=0){state.drag={type:"resize",handle,start:point,original:copy(selected),before:snapshot()};return;}
   }
-  const matches=state.current.document.shapes.map((shape,index) => ({shape,index})).filter(entry=>pointInside(point,shapePoints(entry.shape)));
+  const matches=state.current.document.shapes.map((shape,index) => ({shape,index})).filter(({shape})=>!shape.erase && pointInside(point,shapePoints(shape)));
   if (taskUi.type() === "semantic") matches.reverse();
   else matches.sort((first,second)=>{const firstBounds=bounds(first.shape),secondBounds=bounds(second.shape);return (firstBounds[2]-firstBounds[0])*(firstBounds[3]-firstBounds[1])-(secondBounds[2]-secondBounds[0])*(secondBounds[3]-secondBounds[1]);});
   selectShape(matches[0]?.index ?? -1);
@@ -973,7 +1006,7 @@ function finishDrag() {
 }
 canvas.addEventListener("pointerup",event=>{if(!taskUi.pointerUp(event))finishDrag();});
 canvas.addEventListener("pointerenter",updateCrosshair);
-canvas.addEventListener("pointerleave",()=>{state.canvasPointer=null;updateCrosshair();});
+canvas.addEventListener("pointerleave",()=>{state.canvasPointer=null;updateCrosshair();if(state.tool==="hand")draw();});
 canvas.addEventListener("pointercancel",()=>{if(state.drag?.before)state.current.document=state.drag.before;state.drag=null;state.rectangle=null;state.canvasPointer=null;taskUi.cancelPointer();draw();});
 canvas.addEventListener("dblclick",()=>{if(state.tool==="polygon" && !state.busy)finishPolygon();});
 canvas.addEventListener("contextmenu",event=>event.preventDefault());
@@ -981,32 +1014,38 @@ canvas.addEventListener("wheel",event=>{event.preventDefault();if(state.busy)ret
 new ResizeObserver(resizeCanvas).observe(element("canvasWrap"));
 
 function modelOptions() {
-  return {confidence:Number(element("confidence").value),iou:Number(element("iou").value),image_size:Number(element("imageSize").value),duplicate_iou:Number(element("duplicateIou").value),text_det_thresh:Number(element("ocrThreshold").value)};
+  return {...multiTaskUi.payload(),confidence:Number(element("confidence").value),iou:Number(element("iou").value),image_size:Number(element("imageSize").value),duplicate_iou:Number(element("duplicateIou").value),text_det_thresh:Number(element("ocrThreshold").value)};
 }
 async function saveModelConfig() {
   const path=element("modelPath").value.trim();
   if(path===state.project.model_path)return;
-  const project=await api(projectUrl("/model"),"POST",{path});
+  const project=await api(projectUrl("/model"),"POST",{path,...multiTaskUi.payload()});
   Object.assign(state.project,project);
+  if (multiTaskUi.enabled()) state.project.model_path = state.project.task_models?.[multiTaskUi.active()] || "";
   element("modelSelectionStatus").textContent="模型配置已保存，下次预标注将使用此权重；首次推理校验类别。";
   toast("模型路径已保存；首次推理会校验类别映射");
 }
 function modelSelectionChanged() {
   const path=element("modelPath").value.trim();
+  const hand = taskUi.type() === "hand_pose";
+  const useMediaPipe = hand && (!path || /\.task$/i.test(path));
   element("modelPath").title=path;
-  element("modelSelectionStatus").textContent=path===state.project?.model_path ? "当前已保存的模型" : path ? "已选择新模型，尚未保存配置" : "请选择可信的本地 .pt 模型";
+  if (hand) {
+    for (const id of ["modelIouControl", "modelImageSizeControl"]) element(id).hidden = useMediaPipe;
+  }
+  element("modelSelectionStatus").textContent=path ? (path===state.project?.model_path ? "当前已保存的模型" : "已选择新模型，尚未保存配置")
+    : hand ? "留空使用本地 MediaPipe Hand Landmarker" : "请选择可信的本地 .pt 模型";
 }
 function renderModelBrowser() {
   const listing=modelBrowser.listing;
-  const ocr=modelBrowser.kind==="ocr";
   if(!listing)return;
   element("modelBrowserPath").value=listing.path;
   element("modelBrowserPath").title=listing.path;
   element("modelBrowserDrive").innerHTML='<option value="">磁盘位置</option>'+listing.roots.map(path=>`<option value="${escapeHtml(path)}">${escapeHtml(path)}</option>`).join("");
   element("modelBrowserCount").textContent=`${listing.search ? "含子文件夹 · " : ""}${listing.directories.length} 个文件夹 · ${listing.files.length} 个模型`;
   const folders=listing.directories.map(item=>`<button type="button" class="model-file-row folder" data-model-directory="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}"><b>▸</b><span>${escapeHtml(item.name)}</span><small>打开文件夹</small></button>`).join("");
-  const files=listing.files.map(item=>`<button type="button" class="model-file-row" data-model-file="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}"><b>${ocr ? escapeHtml(item.name.slice(item.name.lastIndexOf("."))) : ".pt"}</b><span>${escapeHtml(item.name)}</span><small>${(item.size/1024/1024).toFixed(1)} MB · 选择</small></button>`).join("");
-  element("modelBrowserList").innerHTML=folders+files || `<p class="empty-list">${ocr ? "此处没有子文件夹或 OCR 推理文件，请选择其他文件夹。" : listing.search ? "未找到 .pt 模型，请选择其他文件夹。" : "此处没有子文件夹或 .pt 模型。"}</p>`;
+  const files=listing.files.map(item=>`<button type="button" class="model-file-row" data-model-file="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}"><b>${escapeHtml(item.name.slice(item.name.lastIndexOf(".")))}</b><span>${escapeHtml(item.name)}</span><small>${(item.size/1024/1024).toFixed(1)} MB · 选择</small></button>`).join("");
+  element("modelBrowserList").innerHTML=folders+files || '<p class="empty-list">未找到适用模型，请选择其他文件夹。</p>';
   element("modelBrowserError").textContent=listing.partial ? "结果可能不完整（访问权限、扫描时间或数量上限）；请选择更具体的文件夹继续查找。" : "";
 }
 function setModelBrowserLoading(value) {
@@ -1021,9 +1060,9 @@ async function loadModelDirectory(path, search=false) {
   const projectId=state.project.id;
   setModelBrowserLoading(true);
   element("modelBrowserError").textContent="";
-  element("modelBrowserCount").textContent=search ? "正在查找 .pt 模型（包含子文件夹）…" : "正在读取本机文件夹…";
+  element("modelBrowserCount").textContent=search ? "正在查找模型（包含子文件夹）…" : "正在读取本机文件夹…";
   try {
-    const listing=await api(projectUrl(search ? "/model/search" : "/model/browse"),"POST",{path,...(modelBrowser.kind==="ocr" ? {kind:"ocr"} : {})});
+    const listing=await api(projectUrl(search ? "/model/search" : "/model/browse"),"POST",{path,...multiTaskUi.payload(),...(modelBrowser.kind==="ocr" ? {kind:"ocr"} : {})});
     if(sequence!==modelBrowser.sequence || !element("modelBrowserDialog").open || state.project.id!==projectId)return;
     modelBrowser.listing=listing;
     renderModelBrowser();
@@ -1039,12 +1078,13 @@ async function openModelBrowser(mode, target="modelPath") {
   modelBrowser.target=target;
   modelBrowser.kind=["ocrDetectionModel","ocrRecognitionModel"].includes(target) ? "ocr" : "yolo";
   const ocr=modelBrowser.kind==="ocr";
+  const weightTypes = taskUi.type() === "hand_pose" ? ".task 或 .pt" : ".pt";
   modelBrowser.listing=null;
   element("modelBrowserList").innerHTML="";
   element("modelBrowserDrive").innerHTML='<option value="">磁盘位置</option>';
   element("modelBrowserPath").value="";
   element("modelBrowserTitle").textContent=ocr ? "选择本机 OCR 模型" : mode==="folder" ? "选择模型文件夹" : "选择本机模型文件";
-  element("modelBrowserHelp").textContent=ocr ? "按后缀显示 OCR 推理文件，支持自定义名称。点击 .pdiparams 等文件选择；同目录须有配套配置和计算图，多个模型请明确选择具体文件。也可粘贴文件 / 文件夹地址。" : mode==="folder" ? "打开目标文件夹，点击下方“选择此文件夹并查找模型”，再从结果中明确选择一个 .pt 文件。" : "点击文件夹进入，点击 .pt 文件选择；仅读取路径，不上传或加载文件。";
+  element("modelBrowserHelp").textContent=ocr ? "按后缀显示 OCR 推理文件，支持自定义名称。点击 .pdiparams 等文件选择；同目录须有配套配置和计算图，多个模型请明确选择具体文件。也可粘贴文件 / 文件夹地址。" : mode==="folder" ? `打开目标文件夹，点击“选择此文件夹并查找模型”，再选择一个 ${weightTypes} 文件。` : `点击文件夹进入，再选择一个 ${weightTypes} 文件。`;
   element("searchModelFolder").textContent=ocr ? "选择此模型文件夹" : "选择此文件夹并查找模型";
   element("searchModelFolder").hidden=mode!=="folder";
   element("modelBrowserDialog").showModal();
@@ -1057,6 +1097,22 @@ function chooseModelFile(path) {
   field.dispatchEvent(new Event("input",{bubbles:true}));
   element("modelBrowserDialog").close();
   field.focus({preventScroll:true});
+}
+async function selectModelFile() {
+  if (taskUi.type() !== "hand_pose") return openModelBrowser("file");
+  const button = element("browseModelFile");
+  button.disabled = true;
+  try {
+    const selection = await api(projectUrl("/model/select"), "POST", {
+      path:element("modelPath").value.trim(), ...multiTaskUi.payload(),
+    });
+    if (!selection.cancelled && element("modelDialog").open) {
+      element("modelPath").value = selection.path;
+      modelSelectionChanged();
+    }
+  } finally {
+    button.disabled = false;
+  }
 }
 function updateImageSelection() {
   const files=projectImages.files;
@@ -1155,9 +1211,10 @@ async function refreshOcrRuntime(status=null) {
 function openModelDialog() {
   if(!state.project)return;
   element("modelPath").value=state.project.model_path;
+  element("batchReplace").checked = false;
   modelSelectionChanged();
-  const scope = filters().status === "curated" ? "相似筛图后保留的未开始图片" : "未开始图片";
-  element("batchScope").textContent=`${filters().batch || "全部批次"}${filters().query ? " · 搜索 "+filters().query : ""} · ${scope}`;
+  const scope = filters().status === "curated" ? "相似筛图后保留的未开始图片" : "未审核图片，优先处理未开始图片";
+  element("batchScope").textContent=`${multiTaskUi.enabled() ? taskUi.name() + " · " : ""}${filters().batch || "全部批次"}${filters().query ? " · 搜索 "+filters().query : ""} · ${scope}`;
   element("modelDialog").showModal();
   if(taskUi.type()==="ocr")refreshOcrRuntime().catch(error=>{element("ocrRuntimeStatus").textContent=error.message;});
   pollJobs().catch(error=>toast(error.message,true));
@@ -1166,7 +1223,7 @@ async function predictCurrent() {
   if(!state.current || state.busy)return;
   const ocr=taskUi.type()==="ocr";
   if(ocr && !ocrUi.ensureModelsSaved())return;
-  if(!ocr && !element("modelPath").value.trim()){openModelDialog();return;}
+  if(!ocr && taskUi.type() !== "hand_pose" && !element("modelPath").value.trim()){openModelDialog();return;}
   if(!ocr)await saveModelConfig();
   element("modelDialog").close();
   setBusy(true,"模型正在推理；首次加载可能需要片刻…");
@@ -1181,7 +1238,7 @@ async function predictCurrent() {
 }
 function applyPrediction(append) {
   if(!state.prediction || !state.current)return;
-  if(state.prediction.base_version!==state.current.version || state.prediction.image_sha256!==state.current.image_sha256)throw new Error("标注版本或图片已变化，请重新推理");
+  if(state.prediction.base_version!==state.current.version || state.prediction.image_sha256!==state.current.image_sha256 || (multiTaskUi.enabled() && state.prediction.active_task !== multiTaskUi.active()))throw new Error("标注版本、任务或图片已变化，请重新推理");
   checkpoint();
   const incoming = copy(state.prediction.shapes);
   const prior = append ? state.current.document.shapes : [];
@@ -1216,9 +1273,14 @@ async function startBatch() {
   if(!await ensureSaved())return;
   const limit=Number(element("batchLimit").value);
   const curated = filters().status === "curated";
-  const scope = curated ? "筛后队列中保留的" : "";
-  if(!window.confirm(`即将对 ${filters().batch || "全部批次"}内最多 ${limit} 张${scope}未开始图片运行本地模型，结果将进入待审核队列。继续？`))return;
-  await api(projectUrl("/jobs"),"POST",{...modelOptions(),batch:filters().batch,query:filters().query,limit,curated});
+  const scope = curated ? "筛后队列中保留的未开始图片" : "未审核图片";
+  const taskScope = multiTaskUi.enabled() ? ` · ${taskUi.name()}层` : "";
+  const replace = element("batchReplace").checked;
+  const action = replace ? "有候选的图片将替换当前任务的全部未审核标注，原版本可在历史中恢复。" :
+    "新候选追加到已有标注，等待人工审核。";
+  if(!window.confirm(`${filters().batch || "全部批次"}${taskScope}内最多 ${limit} 张${scope}将运行本地模型。${action}继续？`))return;
+  await api(projectUrl("/jobs"),"POST",{...modelOptions(),batch:filters().batch,query:filters().query,limit,curated,
+    replace_existing:replace});
   toast("批量任务已启动，可以继续标注其他图片");
   await pollJobs();
 }
@@ -1228,13 +1290,27 @@ async function pollJobs() {
   const jobs=await api(projectUrl("/jobs"));
   if (state.project?.id !== project) return;
   efficiency.updateJobs(jobs);
-  if (element("sam3Jobs")) element("sam3Jobs").textContent = jobs.filter(job => job.kind === "sam3_contours").slice(0,3).map(job =>
-    `${({queued:"等待",running:"生成中",completed:"完成",completed_with_errors:"完成含失败",cancelled:"已取消",failed:"失败",interrupted:"已中断"})[job.status] || job.status}：${job.done+job.skipped+job.failed}/${job.total} 张 · ${job.candidates || 0} 个轮廓 · ${job.unmatched || 0} 个框未匹配 · 失败 ${job.failed}`).join("\n");
+  const contourJobs = jobs.filter(job => job.kind === "sam3_contours");
+  const contourTaskNames = {detect:"目标检测", segment:"实例分割", semantic:"语义分割"};
+  element("sam3Jobs").textContent = contourJobs.slice(0,3).map(job => {
+    const status = {queued:"等待",running:"生成中",completed:"完成",completed_with_errors:"完成含失败",
+      cancelled:"已取消",failed:"失败",interrupted:"已中断"}[job.status] || job.status;
+    const layers = Object.entries(job.task_results || {
+      [job.options?.active_task || "detect"]:{candidates:job.candidates, unmatched:job.unmatched}
+    }).map(([task, result]) => `${contourTaskNames[task] || task} ${result.candidates || 0} 个候选 · ${result.unmatched || 0} 个框未匹配`);
+    const failure = job.failed ? ` · 失败 ${job.failed} 张${job.errors?.length ? " · " + job.errors.at(-1).error : ""}` : "";
+    return `${status} · ${job.done+job.skipped+job.failed}/${job.total} 张 · ${layers.join(" / ")}${failure}`;
+  }).join("\n");
+  sam3Ui.updateBatchProgress(contourJobs[0]);
   const jobNames={queued:"等待中",running:"推理中",completed:"已完成",completed_with_errors:"完成，含失败",cancelled:"已取消",interrupted:"启动前任务已中断",failed:"失败"};
   const running=jobs.find(job=>["running","queued"].includes(job.status));
   element("jobStatus").hidden=!running;
   const jobStages = {audit:"疑点扫描", routing:"智能审核分流", sam3_contours:"批量轮廓候选", duplicate_cleanup:"重复框清理"};
-  if(running)element("jobStatus").textContent=`✦ ${jobStages[running.kind] || "批量预标注"} ${running.done+running.skipped+running.failed} / ${running.total}`;
+  if (running) {
+    const processing = running.kind === "sam3_contours" && running.current_photo
+      ? ` · ${contourTaskNames[running.current_task] || "SAM3"} · ${running.current_photo} · ${running.current_boxes} 个框` : "";
+    element("jobStatus").textContent = `✦ ${jobStages[running.kind] || "批量预标注"} ${running.done+running.skipped+running.failed} / ${running.total}${processing}`;
+  }
   element("jobsList").innerHTML=jobs.slice(0,4).map(job=>`<div class="job-row"><div><strong>${jobStages[job.kind] ? jobStages[job.kind] + " · " : ""}${jobNames[job.status] || escapeHtml(job.status)} · ${job.done} / ${job.total}</strong><small>跳过 ${job.skipped} · 失败 ${job.failed}${job.kind==="duplicate_cleanup" ? " · 已移除 "+(job.removed || 0)+" 个重复框" : ""}${job.kind==="sam3_contours" ? " · "+(job.candidates || 0)+" 个轮廓 · "+(job.unmatched || 0)+" 个框未匹配" : ""}${job.errors?.length ? " · "+escapeHtml(job.errors.at(-1).error) : ""}</small></div>${["running","queued"].includes(job.status) ? `<button class="button" data-cancel-job="${job.id}">取消</button>`:""}</div>`).join("");
   const signature=jobs.map(job=>`${job.id}:${job.status}:${job.done}`).join("|");
   if(state.jobSignature && state.jobSignature!==signature && !state.busy)await refreshList();
@@ -1248,8 +1324,8 @@ async function showHistory() {
 }
 async function restoreRevision(revision) {
   if(state.busy || !state.current)return;
-  if(!window.confirm("恢复历史版本会作为一个新草稿保存。当前未保存修改将丢弃，已保存历史不会删除。继续？"))return;
-  await api(itemUrl("/restore"),"POST",{revision,expected_version:state.current.version});
+  if(!window.confirm((multiTaskUi.enabled() ? "只恢复当前任务层，其他任务不变。" : "") + "恢复历史版本会作为一个新草稿保存。当前未保存修改将丢弃，已保存历史不会删除。继续？"))return;
+  await api(itemUrl("/restore"),"POST",{...multiTaskUi.payload(),revision,expected_version:state.current.version});
   const itemId=state.current.item.id;
   setDirty(false);
   element("historyDialog").close();
@@ -1276,7 +1352,7 @@ function setExportPreviewStatus(message, error=false) {
 }
 
 function exportAugmentationOptions() {
-  const preset = exportAugmentation.task === taskUi.type()
+  const preset = exportAugmentation.task === multiTaskUi.exportTask()
     ? exportAugmentation.presets.find(item => item.id === element("augmentationPreset").value) : undefined;
   for (const id of ["augmentationCopies", "augmentationSeed"]) element(id).disabled = !preset;
   element("augmentationDescription").textContent = preset?.description || "不生成额外图片。";
@@ -1305,17 +1381,16 @@ function exportAugmentationOptions() {
 }
 
 async function loadAugmentationCatalog() {
-  const task = taskUi.type();
+  const task = multiTaskUi.exportTask();
   if (exportAugmentation.loaded && exportAugmentation.task === task) return;
   const sequence = ++exportAugmentation.sequence;
   exportAugmentation.loaded = false;
   exportAugmentation.presets = [];
   element("augmentationPreset").replaceChildren(new Option("不增强 · 保留原样（默认）", "none"));
   element("augmentationPreset").disabled = true;
-  if (!["detect", "segment", "ocr"].includes(task)) return;
   try {
     const catalog = await api(`/api/augmentation-presets?task_type=${encodeURIComponent(task)}`);
-    if (sequence !== exportAugmentation.sequence || task !== taskUi.type()) return;
+    if (sequence !== exportAugmentation.sequence || task !== multiTaskUi.exportTask()) return;
     exportAugmentation.presets = catalog.presets;
     exportAugmentation.maxCopies = catalog.max_copies;
     exportAugmentation.loaded = true;
@@ -1324,7 +1399,7 @@ async function loadAugmentationCatalog() {
     element("augmentationCopies").max = catalog.max_copies;
     element("augmentationPreset").disabled = false;
   } catch (error) {
-    if (sequence !== exportAugmentation.sequence || task !== taskUi.type()) return;
+    if (sequence !== exportAugmentation.sequence || task !== multiTaskUi.exportTask()) return;
     element("augmentationDescription").textContent = `增强方案加载失败。${error.message}`;
   }
 }
@@ -1334,6 +1409,7 @@ function renderExportPreview(data, options) {
   const configuredSplits = Object.keys(exportSplitLabels);
   const activeSplits = configuredSplits.filter(name => counts?.[name] > 0);
   const notes = [];
+  if (data.source_split_preserved) notes.push("保留原项目 train / val / test 分区，不按窗口比例重新打乱；增强仅用于原 train 图");
   if (data.incremental) {
     const change = data.incremental;
     notes.push('增量：新增 ' + change.added + ' 张 / 修改 ' + change.updated + ' 张 / 跳过 ' + change.skipped + ' 张');
@@ -1438,6 +1514,9 @@ async function requestExportPreview(url, options, sequence) {
   const current = () => sequence === exportPreview.sequence && element("exportDialog").open;
   const launch = exportPreview.starting.catch(() => {}).then(async () => {
     if (!current()) return null;
+    if (options.export_task && !(await api("/api/health")).multitask_layer_export) {
+      throw new Error("当前后端尚未加载单任务层导出更新。请保存标注后重启原 LabelPilot 一次，无需另开工具。");
+    }
     const job = await api(`${url}/preview/jobs`, "POST", options);
     if (!current()) {
       await api(`${url}/preview/jobs/${job.id}/cancel`, "POST", {}).catch(() => {});
@@ -1474,6 +1553,7 @@ async function requestExportPreview(url, options, sequence) {
 
 function updateExportPreview() {
   if (exportPreview.running || !element("exportDialog").open) return;
+  multiTaskUi.exportSettings();
   clearTimeout(exportPreview.timer);
   cancelExportPreviewRequest();
   hideExportPreviewProgress();
@@ -1488,11 +1568,11 @@ function updateExportPreview() {
   const summary = element("exportSplitSummary");
   const clean = element("cleanDataset").checked;
   const mergeProjects = element("exportMergeProjects");
-  const crossProjectSupported = taskUi.type() === "ocr" && element("exportFormat").value === "paddleocr"
-    || taskUi.type() === "detect" && element("exportFormat").value === "yolo" && element("exportOutputTask").value === "detect";
+  const crossProjectSupported = !multiTaskUi.enabled() && (taskUi.type() === "ocr" && element("exportFormat").value === "paddleocr"
+    || taskUi.type() === "detect" && element("exportFormat").value === "yolo" && element("exportOutputTask").value === "detect");
   mergeProjects.disabled = clean || !element("exportIncremental").checked || !crossProjectSupported;
   if (mergeProjects.disabled) mergeProjects.checked = false;
-  element("includeImages").disabled = mergeProjects.checked;
+  element("includeImages").disabled = multiTaskUi.exportTask() === "multitask" || mergeProjects.checked;
   if (mergeProjects.checked) element("includeImages").checked = true;
   element("exportUpdateAugmentation").disabled = clean || !element("exportIncremental").checked || mergeProjects.checked;
   if (element("exportUpdateAugmentation").disabled) element("exportUpdateAugmentation").checked = false;
@@ -1516,10 +1596,11 @@ function updateExportPreview() {
   catch (error) { setExportPreviewStatus(error.message, true); return; }
 
   const options = {format:element("exportFormat").value, batch:element("exportBatch").value,
+    ...multiTaskUi.exportPayload(),
     destination:element("exportDestination").value, workers:Number(element("exportWorkers").value),
     update_augmentation:element("exportUpdateAugmentation").checked,
     ...(element("exportIncremental").checked ? {incremental:true, merge_projects:mergeProjects.checked, destination:element("exportDestination").value} : {}),
-    ...(["detect","segment"].includes(taskUi.type()) ? {output_task:element("exportOutputTask").value} : {}),
+    ...(["detect","segment"].includes(multiTaskUi.exportTask()) ? {output_task:element("exportOutputTask").value} : {}),
     reviewed_only:element("reviewedOnly").checked, include_images:element("includeImages").checked, clean, split, augmentation};
   const url = projectUrl("/export");
   setExportPreviewStatus(clean ? "正在读取原图并检查重复和标注异常…" : "正在统计本次导出的标注…");
@@ -1635,7 +1716,7 @@ async function openTrainingDialog() {
   element("trainingBatch").innerHTML = element("exportBatch").innerHTML;
   element("trainingBatch").value = filters().batch;
   element("trainingUnit").value = state.project.has_source_groups ? "source_group" : "image";
-  element("trainingMode").value = state.project.model_path ? "fine_tune" : "scratch";
+  element("trainingMode").value = /\.pt$/i.test(state.project.model_path || "") ? "fine_tune" : "scratch";
   element("trainingMode").querySelector('[value="scratch"]').textContent =
     "从零训练 " + {detect:"YOLO11n", segment:"YOLO11n-seg", semantic:"YOLO26n-sem", hand_pose:"YOLO11n-pose（手部 21 点）"}[taskUi.type()];
   element("trainingRuns").textContent = "正在读取训练记录…";
@@ -2193,11 +2274,15 @@ async function exportDataset() {
 }
 async function createProject() {
   if(state.busy || projectImages.selecting || !await ensureSaved())return;
+  if (element("newSourceFormat").value === "labprism" && (await api("/api/health")).multitask_integration !== 2) {
+    throw new Error("当前后端尚未加载原标注适配功能；请启动独立工作区或重启后端。仅刷新网页不会更新后端。");
+  }
   element("createProject").disabled=true;
   try{
     const project=await api("/api/projects","POST",{name:element("newProjectName").value.trim(),image_root:element("newImageRoot").value.trim(),
+      source_format:element("newSourceFormat").value,
       task_type:taskUi.projectTask(),
-      reuse_annotations:element("newReuseAnnotations").checked,
+      reuse_annotations:taskUi.projectTask() !== "multitask" && element("newReuseAnnotations").checked,
       ...(projectImages.files.length ? {image_files:projectImages.files} : {}),
       annotation_root:element("newAnnotationRoot").value.trim(),preannotation_root:element("newPreannotationRoot").value.trim(),
       classes:element("newClasses").value.split(/\r?\n/).map(name=>name.trim()).filter(Boolean),class_map_path:element("newClassMap").value.trim(),
@@ -2298,9 +2383,24 @@ listen("toggleLabels","click",()=>{state.showLabels=!state.showLabels;draw();});
 listen("objectsTab","click",()=>{element("objectsContent").hidden=false;element("classesContent").hidden=true;element("objectsTab").classList.add("selected");element("classesTab").classList.remove("selected");});
 listen("classesTab","click",()=>{element("objectsContent").hidden=true;element("classesContent").hidden=false;element("objectsTab").classList.remove("selected");element("classesTab").classList.add("selected");});
 for(const id of ["modelSettings","modelSettingsSmall"])listen(id,"click",openModelDialog);
+listen("batchPredictShortcut","click",async()=>{
+  if (taskUi.isMaskTask()) {
+    await sam3Ui.open();
+    if (element("sam3Dialog").open) element("sam3Batch").focus();
+    await pollJobs();
+    return;
+  }
+  openModelDialog();
+  if (element("modelDialog").open) element("batchPredict").focus();
+});
+listen("canvasBatchPredict","click",()=>{
+  if (taskUi.isMaskTask()) return sam3Ui.startBatch(true);
+  openModelDialog();
+  if (element("modelDialog").open) element("batchPredict").focus();
+});
 listen("predictButton","click",predictCurrent);listen("singlePredict","click",predictCurrent);
 listen("saveModel","click",saveModelConfig);listen("batchPredict","click",startBatch);
-listen("browseModelFile","click",()=>openModelBrowser("file"));
+listen("browseModelFile","click",selectModelFile);
 listen("browseModelFolder","click",()=>openModelBrowser("folder"));
 listen("modelPath","input",modelSelectionChanged);
 element("modelBrowserPathForm").addEventListener("submit",event=>{event.preventDefault();if(!modelBrowser.loading)loadModelDirectory(element("modelBrowserPath").value.trim());});
@@ -2337,6 +2437,12 @@ for (const id of ["exportIncremental", "exportMergeProjects", "exportUpdateAugme
   updateExportPreview();
 });
 listen("augmentationPreset", "change", updateExportPreview);
+listen("exportTask", "change", async () => {
+  multiTaskUi.exportSettings();
+  updateExportPreview();
+  await loadAugmentationCatalog();
+  updateExportPreview();
+});
 listen("refreshExportPreview", "click", updateExportPreview);
 listen("cancelExportPreview", "click", () => {
   clearTimeout(exportPreview.timer);
@@ -2489,7 +2595,7 @@ document.addEventListener("keydown",event=>{
   if(state.busy)return;
   if((event.ctrlKey || event.metaKey) && key==="z"){event.preventDefault();undo(event.shiftKey);return;}
   if(event.ctrlKey || event.metaKey || event.altKey)return;
-  if(taskUi.keydown(key) || efficiency.keydown(event,key)){event.preventDefault();return;}
+  if(taskUi.keydown(key,event) || efficiency.keydown(event,key)){event.preventDefault();return;}
   if(key==="z" || key==="x"){
     event.preventDefault();
     rotateSelectedShape((key==="z" ? -1 : 1)*(event.shiftKey ? 5 : 1), !event.repeat);

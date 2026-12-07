@@ -160,7 +160,7 @@ uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
   const errors = [];
   try {
     await eventually(async () => {try {return (await fetch(`${url}/api/health`)).ok;} catch {return false;}});
-    browser = spawn(chrome, ["--headless=new", "--disable-gpu", "--disable-component-update", "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--window-size=1600,1000", `${url}/__legacy_cache_test`], {windowsHide:true, stdio:"ignore"});
+    browser = spawn(chrome, ["--headless=new", "--disable-gpu", "--disable-extensions", "--disable-component-update", "--disable-background-networking", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--window-size=1600,1000", `${url}/__legacy_cache_test`], {windowsHide:true, stdio:"ignore"});
     const activePort = path.join(profile, "DevToolsActivePort");
     await eventually(() => fs.existsSync(activePort));
     const debugPort = fs.readFileSync(activePort, "utf8").split("\n")[0];
@@ -682,7 +682,17 @@ uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
     await evaluate('(async()=>{const route=projectUrl("/items/"+state.items.at(-1).id);const row=await api(route);await api(route,"PUT",{...row,expected_version:row.version,status:"reviewed",confirmed_empty:true});})()');
     await click("#createExport");
     await waitFor('element("exportResult").textContent.includes("数据已变化") && !element("createExport").disabled');
-    assert.equal(fs.readdirSync(downloads).length, 0, "A stale preview never downloads a ZIP: " + JSON.stringify(downloadEvents));
+    const applicationOutputs = fs.readdirSync(downloads).filter(name => {
+      const file = path.join(downloads, name);
+      if (!fs.statSync(file).isFile()) return true;
+      const handle = fs.openSync(file, "r"), signature = Buffer.alloc(4);
+      try { fs.readSync(handle, signature, 0, 4, 0); } finally { fs.closeSync(handle); }
+      // Chrome can write signed component CRX downloads without a page download event.
+      // A LabelPilot ZIP (including a partial ZIP), dataset folder or other file still fails.
+      return signature.toString("ascii") !== "Cr24";
+    });
+    assert.equal(applicationOutputs.length, 0, "A stale preview never downloads a ZIP: " + JSON.stringify(downloadEvents));
+    assert.equal(downloadEvents.filter(event => event.url.startsWith(url)).length, 0);
     await click("#createExport");
     await waitFor('exportPreview.running && element("exportProgress").value>0 && element("exportProgress").value<100');
     await check('!element("exportProgress").hidden && element("exportProgressDetail").textContent.includes("/ 4 张") && element("exportControls").disabled', "The browser displays live measured progress while the export worker is still running");
@@ -1294,10 +1304,11 @@ print('Rotation ZIP: all angles, dimensions, exact normalized boxes and train-on
     const savedVersion = await evaluate('state.current.version');
     await evaluate('zoom(1.35); window.beforeResumeReload=true;');
     const savedZoom = await evaluate('state.scale');
-    await sleep(280);
+    await waitFor(`(()=>{const remembered=JSON.parse(localStorage.getItem("labelpilot-position-"+state.project.id));return remembered?.version===${savedVersion} && remembered.selected===1 && Math.abs(remembered.scale-${savedZoom})<.001;})()`);
     await cdp("Page.reload");
     await waitFor(`window.beforeResumeReload!==true && typeof state!=="undefined" && !state.busy && state.current?.item.id===${JSON.stringify(resumeItem)}`);
-    await check(`state.current.version===${savedVersion} && state.current.status==="draft" && state.selected===1 && Math.abs(state.scale-${savedZoom})<.001`, "Idle editing saves a draft and a reload restores the image, box selection and zoom");
+    const resumedView = await evaluate('({version:state.current.version,status:state.current.status,selected:state.selected,scale:state.scale,remembered:JSON.parse(localStorage.getItem("labelpilot-position-"+state.project.id))})');
+    await check(`state.current.version===${savedVersion} && state.current.status==="draft" && state.selected===1 && Math.abs(state.scale-${savedZoom})<.001`, "Idle editing saves a draft and a reload restores the image, box selection and zoom: " + JSON.stringify({savedVersion,savedZoom,...resumedView}));
 
     await click("#automationButton");
     await waitFor('element("automationDialog").open && !element("runIntake").disabled');
@@ -1329,8 +1340,8 @@ print('Rotation ZIP: all angles, dimensions, exact normalized boxes and train-on
     };
     if (await evaluate('element("autoDraft").checked')) await click("#autoDraft");
     await click("#newProjectButton");
-    await check('document.querySelector(".logo img").naturalWidth>0 && document.querySelectorAll(".task-option").length===5',
-      "The RealityLoop logo loads and the project dialog offers five task types including OCR");
+    await check('document.querySelector(".logo img").naturalWidth>0 && document.querySelectorAll(".task-option").length===6 && !!document.querySelector(".task-option input[value=multitask]")',
+      "The RealityLoop logo loads and the project dialog offers six task types including same-image multitask");
     const taskNamesFit = `Array.from(document.querySelectorAll(".task-option")).every(tile =>
       tile.querySelector("span").getBoundingClientRect().right <= tile.getBoundingClientRect().right)`;
     await check(taskNamesFit, "Task names and descriptions fit inside the desktop choices");
@@ -1459,11 +1470,13 @@ print('Rotation ZIP: all angles, dimensions, exact normalized boxes and train-on
     await press("Escape", "Escape");
     await click('[data-tool="brush"]');
     await mouseClick(await point([61,80]));
+    await waitFor('!state.busy && state.current.document.shapes.length===1 && state.current.document.shapes[0].shape_type==="mask"');
     await click('[data-tool="erase"]');
     await setExportValue("brushRadius", "6");
     await mouseClick(await point([61,80]));
-    await check('state.current.document.shapes.length===2 && state.current.document.shapes[1].erase===true && state.current.document.shapes[1].radius===6',
-      "Semantic painting and erasing retain ordered pixel regions");
+    await waitFor('!state.busy');
+    await check('(async()=>{const shapes=state.current.document.shapes;if(shapes.length!==1 || shapes[0].shape_type!=="mask")return false;const shape=shapes[0],image=new Image();image.src="data:image/png;base64,"+shape.mask;await image.decode();const c=document.createElement("canvas");c.width=image.width;c.height=image.height;const ctx=c.getContext("2d");ctx.drawImage(image,0,0);return ctx.getImageData(61-shape.points[0][0],80-shape.points[0][1],1,1).data[0]===0 && ctx.getImageData(0,0,c.width,c.height).data.some((v,i)=>i%4===0 && v===255);})()',
+      "Semantic erasing edits the existing mask pixels, preserving foreground and clearing the stroke center");
     await press("e","KeyE");
     await waitFor('state.items.some(item=>item.status==="reviewed") && !state.busy');
     await click("#exportButton");
@@ -1475,9 +1488,9 @@ print('Rotation ZIP: all angles, dimensions, exact normalized boxes and train-on
     await evaluate('element("exportDialog").close()');
 
     await createTask("ocr", "");
-    await check('state.project.classes[0].name==="text" && element("projectTask").textContent==="OCR 文字与读数" && element("predictButton").hidden && element("trainingButton").hidden',
-      "OCR defaults to the text class and does not expose unsupported YOLO inference or training");
-    await box([10,10], [625,465]);
+    await check('state.project.classes[0].name==="text" && element("projectTask").textContent==="OCR 文字与读数" && !element("predictButton").hidden && element("predictButton").textContent.includes("OCR") && element("trainingButton").hidden',
+      "OCR defaults to text, offers its PaddleOCR preannotation entry and hides unsupported YOLO training");
+    await box([10,10], await evaluate('[state.current.width-15,state.current.height-15]'));
     await check('!element("ocrPickerFields").hidden && document.activeElement.id==="pickerOcrText" && element("pickerOcrPreview").width>0',
       "Drawing a text region opens transcription with a local enlarged preview");
     await cdp("Emulation.setDeviceMetricsOverride", {width:420,height:850,deviceScaleFactor:1,mobile:false});
@@ -1541,8 +1554,9 @@ print('Rotation ZIP: all angles, dimensions, exact normalized boxes and train-on
     await waitFor('state.items.some(item=>item.status==="reviewed") && !state.busy');
     await click("#exportButton");
     await waitFor('element("exportDialog").open && exportPreview.plan');
-    await check('element("exportFormat").value==="paddleocr" && !exportPreview.plan.data.blocking_issue && element("augmentationSettings").hidden',
-      "OCR export selects PaddleOCR and keeps unsafe detection augmentation disabled");
+    await waitFor('exportAugmentation.loaded && exportAugmentation.task==="ocr"');
+    await check('element("exportFormat").value==="paddleocr" && !exportPreview.plan.data.blocking_issue && exportAugmentation.presets.find(value=>value.id==="all").preset_count===8',
+      "OCR export selects PaddleOCR and offers all eight augmentations");
     await evaluate('element("exportDialog").close()');
     await createTask("hand_pose", "");
     await click('[data-tool="hand"]');
