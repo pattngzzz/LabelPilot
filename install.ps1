@@ -6,24 +6,32 @@ param(
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
+$transcriptStarted = $false
 try {
-    if (-not $PythonExe) {
-        if (Get-Command py -ErrorAction SilentlyContinue) {
-            $PythonExe = & py -3.11 -c 'import sys; print(sys.executable)' 2>$null
-            if ($LASTEXITCODE -ne 0) { $PythonExe = $null }
-        }
-        if (-not $PythonExe -and (Get-Command python -ErrorAction SilentlyContinue)) {
-            $PythonExe = (Get-Command python).Source
-        }
+    . (Join-Path $PSScriptRoot 'scripts\bootstrap_python.ps1')
+    if (-not $DryRun -and -not $CheckOnly) {
+        $logDirectory = Join-Path $PSScriptRoot 'data\install-logs'
+        [IO.Directory]::CreateDirectory($logDirectory) | Out-Null
+        Start-Transcript -LiteralPath (Join-Path $logDirectory ('bootstrap-' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.log')) | Out-Null
+        $transcriptStarted = $true
     }
-    if (-not $PythonExe) { throw 'Install Python 3.11 (64 bit), then run install.cmd again.' }
+    $dependencyStages = if ($BaseOnly) { 1 } else { 3 }
+    Write-Host ('[0/' + $dependencyStages + '] Checking Python 3.11 (64 bit), pip, venv and Tk...')
+    $PythonExe = Resolve-LPPython311 -Root $PSScriptRoot -Preferred $PythonExe -DryRun:$DryRun -CheckOnly:$CheckOnly
     $arguments = @((Join-Path $PSScriptRoot 'scripts\install_dependencies.py'), '--device', $Device)
     if ($BaseOnly) { $arguments += '--base-only' }
     if ($DryRun) { $arguments += '--dry-run' }
     if ($CheckOnly) { $arguments += '--check-only' }
-    & $PythonExe @arguments
+    if (-not $PythonExe -and $DryRun) {
+        Write-Host ('[PLAN] Continue with the dependency installer after Python is available: ' + ($arguments -join ' '))
+        exit 0
+    }
+    [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+    & $PythonExe -X utf8 @arguments
     exit $LASTEXITCODE
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
+} finally {
+    if ($transcriptStarted) { Stop-Transcript | Out-Null }
 }

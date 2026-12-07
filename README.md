@@ -63,11 +63,13 @@ LabPrism 的 OCR 原始多变体候选逐项保留；同一区域可能显示多
 
 ### 安装依赖
 
-Windows 安装 Python 3.11（64 位）后，双击 `install.cmd` 可安装基础标注、MediaPipe 手部姿态、PaddleOCR 和 SAM3 ONNX 的依赖。脚本先检查已有工具 / OCR / SAM3 环境，完整可用时直接复用；否则使用 `.venv`、`.venv-ocr`、`.venv-sam3` 三个独立环境，自动检测 NVIDIA 显卡，兼容依赖逐项跳过。终端显示分阶段进度及 pip 下载 / 安装输出，日志保存在 `data/install-logs/`。脚本不下载模型权重，不覆盖已有 OCR / SAM3 配置；安装完成后在工具中选择自己的本地模型。
+Windows 直接双击 `install.cmd` 即可检查并安装 Python 和工具依赖。脚本先查找可用的 Python 3.11（64 位），同时检查 pip、venv 和 Tk；已有版本直接复用。没有时，从 Python 官方下载完整 x64 安装器，验证固定 SHA-256 及 Python Software Foundation 数字签名，再为当前用户安装并继续安装依赖。Python 下载、安装耗时和 pip 进度均可查看，日志保存在 `data/install-logs/`，已验证的安装器会缓存复用。脚本不修改现有 Python 的 PATH 或卸载其他 Python；发现残缺安装目录时明确报错，不覆盖它。自动安装采用官方最后提供完整 Windows 安装器的 [Python 3.11.9](https://www.python.org/downloads/release/python-3119/)，已有可用的更新版 3.11 不会降级。
+
+依赖包含基础标注、MediaPipe 手部姿态、PaddleOCR 和 SAM3 ONNX。脚本先检查已有工具 / OCR / SAM3 环境，完整可用时直接复用；否则使用 `.venv`、`.venv-ocr`、`.venv-sam3` 三个独立环境，自动检测 NVIDIA 显卡，兼容依赖逐项跳过。脚本不下载模型权重，不覆盖已有 OCR / SAM3 配置；安装完成后在工具中选择自己的本地模型。
 
 可在 PowerShell 使用 `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Device cpu` 明确选择 CPU，`-BaseOnly` 仅安装基础标注和手部姿态，`-CheckOnly` 只检测已有环境，`-DryRun` 查看执行计划而不写文件；`-PythonExe` 指定已有 Python 3.11。检测到 NVIDIA 但 CUDA 运行失败时会停止并提示，不会静默切换 CPU。首次完整 GPU 安装需下载数 GB 依赖，请保留安装窗口。基础启动器使用 `data/python-runtime.json` 记录的解释器，未记录时优先 `.venv`；显式设置的 `LABELPILOT_PYTHON` 仍优先。
 
-克隆或下载本仓库，在仓库根目录打开 PowerShell：
+也可自行安装带 `py` 启动器的 Python 3.11，再在仓库根目录打开 PowerShell，手动建立基础环境：
 
 ```powershell
 py -3.11 -m venv .venv

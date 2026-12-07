@@ -4,7 +4,7 @@ $python = $env:LABELPILOT_PYTHON
 if (-not $python) {
     $runtimeConfig = Join-Path $PSScriptRoot 'data\python-runtime.json'
     if (Test-Path -LiteralPath $runtimeConfig) {
-        $python = (Get-Content -LiteralPath $runtimeConfig -Raw | ConvertFrom-Json).python_executable
+        $python = (Get-Content -LiteralPath $runtimeConfig -Raw -Encoding UTF8 | ConvertFrom-Json).python_executable
         if ($python -and -not (Test-Path -LiteralPath $python)) { throw "Configured Python is unavailable: $python. Run install.cmd or set LABELPILOT_PYTHON." }
     }
 }
